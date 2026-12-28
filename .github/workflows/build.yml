@@ -1,0 +1,161 @@
+name: Claudetube
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if nothing changed
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: build
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      newpipe: ${{ steps.check.outputs.newpipe }}
+      extractor: ${{ steps.check.outputs.extractor }}
+      previous: ${{ steps.check.outputs.previous }}
+      patch: ${{ steps.check.outputs.patch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          newpipe="$(gh api repos/TeamNewPipe/NewPipe/releases/latest --jq .tag_name)"
+          extractor="$(gh api repos/TeamNewPipe/NewPipeExtractor/releases/latest --jq .tag_name)"
+          for tag in "$newpipe" "$extractor"; do
+            [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+$ ]] || { echo "Unexpected tag: $tag"; exit 1; }
+          done
+          patch="$(cat claudetube.patch base.txt build.sh | sha256sum | cut -d ' ' -f 1)"
+          # only a repository without releases may start from zero
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq length)" = 0 ]; then
+            echo '{"versionCode": 0}' > last.json
+          else
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern update.json --output last.json
+          fi
+          build=true
+          if [ "$FORCE" != true ] && jq -e --arg n "$newpipe" --arg e "$extractor" --arg p "$patch" \
+              '.newpipe == $n and .extractorTried == $e and .patch == $p' last.json; then
+            build=false
+          fi
+          {
+            echo "build=$build"
+            echo "newpipe=$newpipe"
+            echo "extractor=$extractor"
+            echo "previous=$(jq -er .versionCode last.json)"
+            echo "patch=$patch"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # Runs the code of NewPipe and its dependencies, so it must not see the signing key.
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: bash build.sh "$NEWPIPE" "$EXTRACTOR" "$PREVIOUS"
+        env:
+          NEWPIPE: ${{ needs.check.outputs.newpipe }}
+          EXTRACTOR: ${{ needs.check.outputs.extractor }}
+          PREVIOUS: ${{ needs.check.outputs.previous }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned
+      - name: Sign and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          CERTIFICATE: 0e88b3adddf1692c30d619eb30a50f795ccc2a9eba100962cb67046f917d9bce
+          NEWPIPE: ${{ needs.check.outputs.newpipe }}
+          TRIED: ${{ needs.check.outputs.extractor }}
+          PREVIOUS: ${{ needs.check.outputs.previous }}
+          PATCH: ${{ needs.check.outputs.patch }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Add the secrets KEYSTORE_BASE64 and KEYSTORE_PASSWORD (see README)"
+            exit 1
+          fi
+          value() { sed -n "s/^$1=\([A-Za-z0-9.-]*\)$/\1/p" info.env; }
+          code="$(value CODE)"
+          name="$(value NAME)"
+          extractor="$(value EXTRACTOR)"
+          tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          badging="$("$tools/aapt2" dump badging claudetube-unsigned.apk | head -n 1 || true)"
+          echo "$badging"
+          [[ "$badging" == *"name='app.claudetube' versionCode='$code' versionName='$name'"* ]]
+          [ "$code" -gt "$PREVIOUS" ]
+
+          key="$RUNNER_TEMP/key.p12"
+          trap 'rm -f "$key"' EXIT
+          base64 -d <<< "$KEYSTORE_BASE64" > "$key"
+          "$tools/zipalign" -f -P 16 4 claudetube-unsigned.apk aligned.apk
+          "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 \
+            --ks-pass env:KEYSTORE_PASSWORD --out claudetube.apk aligned.apk
+          "$tools/apksigner" verify --print-certs claudetube.apk | tee certs.txt
+          grep -q "$CERTIFICATE" certs.txt
+
+          tag="v$name"
+          jq -n --argjson versionCode "$code" --arg versionName "$name" \
+            --arg apk "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/claudetube.apk" \
+            --arg sha256 "$(sha256sum claudetube.apk | cut -d ' ' -f 1)" \
+            --arg newpipe "$NEWPIPE" --arg extractor "$extractor" --arg extractorTried "$TRIED" \
+            --arg patch "$PATCH" '$ARGS.named' | tee update.json
+          gh release create "$tag" claudetube.apk update.json --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest --title "Claudetube $name" \
+            --notes "NewPipe $NEWPIPE, NewPipeExtractor $extractor"
+
+  # GitHub stops scheduled workflows after 60 days without commits, unless they are enabled again.
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
