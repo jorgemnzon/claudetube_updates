@@ -470,6 +470,520 @@ index 4780f7567..737e8ad4b 100644
      }
  
      private void hideSystemUi() {
+diff --git a/app/src/main/java/org/schabi/newpipe/fragments/list/comments/CommentReplies.kt b/app/src/main/java/org/schabi/newpipe/fragments/list/comments/CommentReplies.kt
+new file mode 100644
+index 000000000..c62b17d5d
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/fragments/list/comments/CommentReplies.kt
+@@ -0,0 +1,181 @@
++package org.schabi.newpipe.fragments.list.comments
++
++import android.content.Context
++import android.widget.Toast
++import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers
++import io.reactivex.rxjava3.core.Single
++import io.reactivex.rxjava3.disposables.CompositeDisposable
++import io.reactivex.rxjava3.schedulers.Schedulers
++import java.util.IdentityHashMap
++import org.schabi.newpipe.R
++import org.schabi.newpipe.extractor.InfoItem
++import org.schabi.newpipe.extractor.ListExtractor.InfoItemsPage
++import org.schabi.newpipe.extractor.Page
++import org.schabi.newpipe.extractor.comments.CommentsInfoItem
++
++/**
++ * Shows the replies below their comment, as part of the same list.
++ *
++ * @param items the list shown by the screen, where the replies are inserted
++ * @param load gets a page of replies
++ */
++class CommentReplies(
++    private val items: MutableList<InfoItem>,
++    private val changes: Changes,
++    private val load: (Page) -> Single<InfoItemsPage<CommentsInfoItem>>,
++    private val onError: (Throwable) -> Unit
++) {
++    /** The positions are those of [items]. */
++    interface Changes {
++        fun inserted(position: Int, count: Int)
++        fun removed(position: Int, count: Int)
++        fun changed(position: Int)
++    }
++
++    enum class State { CLOSED, LOADING, OPEN }
++
++    private class Thread(var next: Page?) {
++        var loading = true
++    }
++
++    /** The opened comments. Comments have no identity other than being the same object. */
++    private val threads = IdentityHashMap<InfoItem, Thread>()
++    private val parents = IdentityHashMap<InfoItem, InfoItem>()
++    private val disposables = CompositeDisposable()
++
++    fun state(comment: CommentsInfoItem) = when {
++        comment !in threads -> State.CLOSED
++        indexOfLastReply(comment) == indexOf(comment) -> State.LOADING
++        else -> State.OPEN
++    }
++
++    /** 0 for comments, 1 for their replies, and so on. */
++    fun depth(comment: InfoItem): Int = parents[comment]?.let { depth(it) + 1 } ?: 0
++
++    /** The comment that has more replies to load, if [reply] is the last one that is shown. */
++    fun threadToContinue(reply: InfoItem): CommentsInfoItem? = generateSequence(parents[reply]) { parents[it] }
++        .takeWhile { items.getOrNull(indexOfLastReply(it)) === reply }
++        .firstOrNull { threads[it]?.next != null } as? CommentsInfoItem
++
++    fun isLoadingMore(comment: CommentsInfoItem) = threads[comment]?.loading == true
++
++    fun toggle(comment: CommentsInfoItem) {
++        if (comment in threads) {
++            close(comment)
++        } else {
++            val first = comment.replies ?: return
++            threads[comment] = Thread(first)
++            request(comment)
++        }
++    }
++
++    fun loadMore(comment: CommentsInfoItem) {
++        val thread = threads[comment] ?: return
++        if (!thread.loading) {
++            thread.loading = true
++            request(comment)
++        }
++    }
++
++    private fun request(comment: CommentsInfoItem) {
++        val thread = threads[comment] ?: return
++        refresh(comment)
++        disposables.add(
++            load(thread.next!!)
++                .subscribeOn(Schedulers.io())
++                .observeOn(AndroidSchedulers.mainThread())
++                .subscribe({ page ->
++                    // it may have been closed, and even opened again, in the meantime
++                    if (threads[comment] === thread) {
++                        show(comment, thread, page)
++                    }
++                }) { error ->
++                    if (threads[comment] === thread) {
++                        thread.loading = false
++                        if (state(comment) == State.LOADING) {
++                            threads.remove(comment)
++                        }
++                        refresh(comment)
++                        onError(error)
++                    }
++                }
++        )
++    }
++
++    private fun show(
++        comment: CommentsInfoItem,
++        thread: Thread,
++        page: InfoItemsPage<CommentsInfoItem>
++    ) {
++        val position = indexOfLastReply(comment)
++        val replies = page.items.filter { it !== comment }
++        thread.loading = false
++        thread.next = page.nextPage?.takeIf { Page.isValid(it) && replies.isNotEmpty() }
++        if (replies.isEmpty() && position == indexOf(comment)) {
++            threads.remove(comment)
++        }
++        replies.forEach { parents[it] = comment }
++        items.addAll(position + 1, replies)
++        changes.inserted(position + 1, replies.size)
++        // the previous last reply had the button to load these ones
++        changes.changed(position)
++        refresh(comment)
++    }
++
++    private fun close(comment: CommentsInfoItem) {
++        val position = indexOf(comment)
++        val last = indexOfLastReply(comment)
++        val replies = items.subList(position + 1, last + 1)
++        replies.forEach {
++            parents.remove(it)
++            threads.remove(it)
++        }
++        threads.remove(comment)
++        val count = replies.size
++        replies.clear()
++        changes.removed(position + 1, count)
++        refresh(comment)
++    }
++
++    private fun refresh(comment: InfoItem) {
++        val position = indexOf(comment)
++        if (position >= 0) {
++            changes.changed(position)
++            val last = indexOfLastReply(comment)
++            if (last != position) {
++                changes.changed(last)
++            }
++        }
++    }
++
++    private fun indexOf(comment: InfoItem) = items.indexOfFirst { it === comment }
++
++    private fun indexOfLastReply(comment: InfoItem): Int {
++        val start = indexOf(comment)
++        val depth = depth(comment)
++        var last = start
++        while (last + 1 < items.size && depth(items[last + 1]) > depth) {
++            last++
++        }
++        return last
++    }
++
++    /** What has to be saved, since the opened threads are not. */
++    fun withoutReplies(): List<InfoItem> = items.filter { it !in parents }
++
++    /** Must be called when the list is replaced. */
++    fun clear() {
++        disposables.clear()
++        threads.clear()
++        parents.clear()
++    }
++
++    companion object {
++        @JvmStatic
++        fun showError(context: Context, error: Throwable) = Toast.makeText(
++            context,
++            context.getString(R.string.music_error, error.localizedMessage ?: error.toString()),
++            Toast.LENGTH_LONG
++        ).show()
++    }
++}
+diff --git a/app/src/main/java/org/schabi/newpipe/fragments/list/comments/CommentsFragment.java b/app/src/main/java/org/schabi/newpipe/fragments/list/comments/CommentsFragment.java
+index e25e02794..7e8dc8645 100644
+--- a/app/src/main/java/org/schabi/newpipe/fragments/list/comments/CommentsFragment.java
++++ b/app/src/main/java/org/schabi/newpipe/fragments/list/comments/CommentsFragment.java
+@@ -10,6 +10,7 @@ import android.widget.TextView;
+ 
+ import androidx.annotation.NonNull;
+ import androidx.annotation.Nullable;
++import androidx.recyclerview.widget.LinearLayoutManager;
+ 
+ import org.schabi.newpipe.R;
+ import org.schabi.newpipe.error.UserAction;
+@@ -21,14 +22,21 @@ import org.schabi.newpipe.info_list.ItemViewMode;
+ import org.schabi.newpipe.ktx.ViewUtils;
+ import org.schabi.newpipe.util.ExtractorHelper;
+ 
++import java.util.ArrayList;
++import java.util.LinkedList;
++import java.util.Queue;
++
+ import io.reactivex.rxjava3.core.Single;
+ import io.reactivex.rxjava3.disposables.CompositeDisposable;
++import kotlin.Unit;
+ 
+ public class CommentsFragment extends BaseListInfoFragment<CommentsInfoItem, CommentsInfo> {
+     private final CompositeDisposable disposables = new CompositeDisposable();
+ 
+     private TextView emptyStateDesc;
+ 
++    private CommentReplies commentReplies;
++
+     public static CommentsFragment getInstance(final int serviceId, final String url,
+                                                final String name) {
+         final CommentsFragment instance = new CommentsFragment();
+@@ -45,6 +53,42 @@ public class CommentsFragment extends BaseListInfoFragment<CommentsInfoItem, Com
+         super.initViews(rootView, savedInstanceState);
+ 
+         emptyStateDesc = rootView.findViewById(R.id.empty_state_desc);
++
++        if (commentReplies == null) {
++            commentReplies = new CommentReplies(infoListAdapter.getItemsList(),
++                    new RepliesChanges(),
++                    page -> ExtractorHelper.getMoreCommentItems(serviceId, url, page),
++                    error -> {
++                        if (getContext() != null) {
++                            CommentReplies.showError(getContext(), error);
++                        }
++                        return Unit.INSTANCE;
++                    });
++        }
++        infoListAdapter.setCommentReplies(commentReplies);
++    }
++
++    private final class RepliesChanges implements CommentReplies.Changes {
++        @Override
++        public void inserted(final int position, final int count) {
++            infoListAdapter.notifyItemRangeInserted(position, count);
++        }
++
++        @Override
++        public void removed(final int position, final int count) {
++            infoListAdapter.notifyItemRangeRemoved(position, count);
++            // if they were closed from their last ones, show the comment they belong to
++            if (itemsList.getLayoutManager() instanceof LinearLayoutManager manager
++                    && manager.findFirstVisibleItemPosition() >= position) {
++                manager.scrollToPositionWithOffset(position - 1, 0);
++            }
++        }
++
++        @Override
++        public void changed(final int position) {
++            // the payload keeps everything but the buttons as it is
++            infoListAdapter.notifyItemChanged(position, this);
++        }
+     }
+ 
+     /*//////////////////////////////////////////////////////////////////////////
+@@ -62,12 +106,47 @@ public class CommentsFragment extends BaseListInfoFragment<CommentsInfoItem, Com
+     public void onDestroy() {
+         super.onDestroy();
+         disposables.clear();
++        if (commentReplies != null) {
++            commentReplies.clear();
++        }
++    }
++
++    /*//////////////////////////////////////////////////////////////////////////
++    // State saving
++    //////////////////////////////////////////////////////////////////////////*/
++
++    @Override
++    public void writeTo(final Queue<Object> objectsToSave) {
++        final Queue<Object> all = new LinkedList<>();
++        super.writeTo(all);
++        // the first one is the list, which would no longer tell comments and replies apart
++        all.poll();
++        objectsToSave.add(commentReplies == null
++                ? new ArrayList<>(infoListAdapter.getItemsList())
++                : commentReplies.withoutReplies());
++        objectsToSave.addAll(all);
++    }
++
++    @Override
++    public void readFrom(@NonNull final Queue<Object> savedObjects) throws Exception {
++        if (commentReplies != null) {
++            commentReplies.clear();
++        }
++        super.readFrom(savedObjects);
+     }
+ 
+     /*//////////////////////////////////////////////////////////////////////////
+     // Load and handle
+     //////////////////////////////////////////////////////////////////////////*/
+ 
++    @Override
++    public void startLoading(final boolean forceLoad) {
++        if (commentReplies != null) {
++            commentReplies.clear();
++        }
++        super.startLoading(forceLoad);
++    }
++
+     @Override
+     protected Single<ListExtractor.InfoItemsPage<CommentsInfoItem>> loadMoreItemsLogic() {
+         return ExtractorHelper.getMoreCommentItems(serviceId, currentInfo, currentNextPage);
+diff --git a/app/src/main/java/org/schabi/newpipe/info_list/InfoItemBuilder.kt b/app/src/main/java/org/schabi/newpipe/info_list/InfoItemBuilder.kt
+index cf674180e..ac50cede4 100644
+--- a/app/src/main/java/org/schabi/newpipe/info_list/InfoItemBuilder.kt
++++ b/app/src/main/java/org/schabi/newpipe/info_list/InfoItemBuilder.kt
+@@ -10,6 +10,7 @@ import org.schabi.newpipe.extractor.channel.ChannelInfoItem
+ import org.schabi.newpipe.extractor.comments.CommentsInfoItem
+ import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
+ import org.schabi.newpipe.extractor.stream.StreamInfoItem
++import org.schabi.newpipe.fragments.list.comments.CommentReplies
+ import org.schabi.newpipe.util.OnClickGesture
+ 
+ class InfoItemBuilder(val context: Context) {
+@@ -17,4 +18,7 @@ class InfoItemBuilder(val context: Context) {
+     var onChannelSelectedListener: OnClickGesture<ChannelInfoItem>? = null
+     var onPlaylistSelectedListener: OnClickGesture<PlaylistInfoItem>? = null
+     var onCommentsSelectedListener: OnClickGesture<CommentsInfoItem>? = null
++
++    /** Shows replies inside of the list. Without it they are opened in a screen of their own. */
++    var commentReplies: CommentReplies? = null
+ }
+diff --git a/app/src/main/java/org/schabi/newpipe/info_list/InfoListAdapter.java b/app/src/main/java/org/schabi/newpipe/info_list/InfoListAdapter.java
+index 575568c00..860afdab2 100644
+--- a/app/src/main/java/org/schabi/newpipe/info_list/InfoListAdapter.java
++++ b/app/src/main/java/org/schabi/newpipe/info_list/InfoListAdapter.java
+@@ -17,6 +17,7 @@ import org.schabi.newpipe.extractor.channel.ChannelInfoItem;
+ import org.schabi.newpipe.extractor.comments.CommentsInfoItem;
+ import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem;
+ import org.schabi.newpipe.extractor.stream.StreamInfoItem;
++import org.schabi.newpipe.fragments.list.comments.CommentReplies;
+ import org.schabi.newpipe.info_list.holder.ChannelCardInfoItemHolder;
+ import org.schabi.newpipe.info_list.holder.ChannelGridInfoItemHolder;
+ import org.schabi.newpipe.info_list.holder.ChannelInfoItemHolder;
+@@ -115,6 +116,10 @@ public class InfoListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
+         infoItemBuilder.setOnCommentsSelectedListener(listener);
+     }
+ 
++    public void setCommentReplies(final CommentReplies commentReplies) {
++        infoItemBuilder.setCommentReplies(commentReplies);
++    }
++
+     public void setUseMiniVariant(final boolean useMiniVariant) {
+         this.useMiniVariant = useMiniVariant;
+     }
+@@ -340,6 +345,19 @@ public class InfoListAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolde
+         }
+     }
+ 
++    @Override
++    public void onBindViewHolder(@NonNull final RecyclerView.ViewHolder holder,
++                                 final int position,
++                                 @NonNull final List<Object> payloads) {
++        if (!payloads.isEmpty() && holder instanceof CommentInfoItemHolder) {
++            // keeps the rest of the comment as it is, e.g. its text may be expanded
++            ((CommentInfoItemHolder) holder).updateReplies(
++                    (CommentsInfoItem) infoItemList.get(hasHeader() ? position - 1 : position));
++        } else {
++            super.onBindViewHolder(holder, position, payloads);
++        }
++    }
++
+     public GridLayoutManager.SpanSizeLookup getSpanSizeLookup(final int spanCount) {
+         return new GridLayoutManager.SpanSizeLookup() {
+             @Override
+diff --git a/app/src/main/java/org/schabi/newpipe/info_list/holder/CommentInfoItemHolder.java b/app/src/main/java/org/schabi/newpipe/info_list/holder/CommentInfoItemHolder.java
+index 5dee128eb..6f5d4741c 100644
+--- a/app/src/main/java/org/schabi/newpipe/info_list/holder/CommentInfoItemHolder.java
++++ b/app/src/main/java/org/schabi/newpipe/info_list/holder/CommentInfoItemHolder.java
+@@ -3,6 +3,7 @@ package org.schabi.newpipe.info_list.holder;
+ import static org.schabi.newpipe.util.ServiceHelper.getServiceById;
+ import static org.schabi.newpipe.util.text.TouchUtils.getOffsetForHorizontalLine;
+ 
++import android.content.Context;
+ import android.text.Spanned;
+ import android.text.method.LinkMovementMethod;
+ import android.text.style.ClickableSpan;
+@@ -21,6 +22,7 @@ import androidx.fragment.app.FragmentActivity;
+ import org.schabi.newpipe.R;
+ import org.schabi.newpipe.extractor.InfoItem;
+ import org.schabi.newpipe.extractor.comments.CommentsInfoItem;
++import org.schabi.newpipe.fragments.list.comments.CommentReplies;
+ import org.schabi.newpipe.info_list.InfoItemBuilder;
+ import org.schabi.newpipe.local.history.HistoryRecordManager;
+ import org.schabi.newpipe.util.DeviceUtils;
+@@ -34,6 +36,9 @@ import org.schabi.newpipe.util.text.TextEllipsizer;
+ public class CommentInfoItemHolder extends InfoItemHolder {
+ 
+     private static final int COMMENT_DEFAULT_LINES = 2;
++    private static final int AVATAR_DP = 42;
++    private static final int REPLY_AVATAR_DP = 28;
++    private static final int INDENTATION_DP = 44;
+     private final int commentHorizontalPadding;
+     private final int commentVerticalPadding;
+ 
+@@ -46,6 +51,7 @@ public class CommentInfoItemHolder extends InfoItemHolder {
+     private final ImageView itemHeartView;
+     private final ImageView itemPinnedView;
+     private final Button repliesButton;
++    private final Button moreRepliesButton;
+ 
+     @NonNull
+     private final TextEllipsizer textEllipsizer;
+@@ -63,6 +69,7 @@ public class CommentInfoItemHolder extends InfoItemHolder {
+         itemHeartView = itemView.findViewById(R.id.detail_heart_image_view);
+         itemPinnedView = itemView.findViewById(R.id.detail_pinned_view);
+         repliesButton = itemView.findViewById(R.id.replies_button);
++        moreRepliesButton = itemView.findViewById(R.id.more_replies_button);
+ 
+         commentHorizontalPadding = (int) infoItemBuilder.getContext()
+                 .getResources().getDimension(R.dimen.comments_horizontal_padding);
+@@ -90,12 +97,8 @@ public class CommentInfoItemHolder extends InfoItemHolder {
+         CoilHelper.INSTANCE.loadAvatar(itemThumbnailView, item.getUploaderAvatars());
+         if (ImageStrategy.shouldLoadImages()) {
+             itemThumbnailView.setVisibility(View.VISIBLE);
+-            itemRoot.setPadding(commentVerticalPadding, commentVerticalPadding,
+-                    commentVerticalPadding, commentVerticalPadding);
+         } else {
+             itemThumbnailView.setVisibility(View.GONE);
+-            itemRoot.setPadding(commentHorizontalPadding, commentVerticalPadding,
+-                    commentHorizontalPadding, commentVerticalPadding);
+         }
+         itemThumbnailView.setOnClickListener(view -> openCommentAuthor(item));
+ 
+@@ -115,14 +118,7 @@ public class CommentInfoItemHolder extends InfoItemHolder {
+ 
+         itemHeartView.setVisibility(item.isHeartedByUploader() ? View.VISIBLE : View.GONE);
+ 
+-        final boolean hasReplies = item.getReplies() != null;
+-        repliesButton.setOnClickListener(hasReplies ? v -> openCommentReplies(item) : null);
+-        repliesButton.setVisibility(hasReplies ? View.VISIBLE : View.GONE);
+-        repliesButton.setText(hasReplies
+-                ? Localization.replyCount(itemBuilder.getContext(), item.getReplyCount()) : "");
+-        ((RelativeLayout.LayoutParams) itemThumbsUpView.getLayoutParams()).topMargin =
+-                hasReplies ? 0 : DeviceUtils.dpToPx(6, itemBuilder.getContext());
+-
++        updateReplies(item);
+ 
+         // setup comment content and click listeners to expand/ellipsize it
+         textEllipsizer.setStreamingService(getServiceById(item.getServiceId()));
+@@ -172,12 +168,63 @@ public class CommentInfoItemHolder extends InfoItemHolder {
+         });
+     }
+ 
++    /**
++     * Updates the buttons of the replies, and the indentation if this is a reply.
++     *
++     * @param item the comment shown by this holder
++     */
++    public void updateReplies(@NonNull final CommentsInfoItem item) {
++        final Context context = itemBuilder.getContext();
++        final CommentReplies replies = itemBuilder.getCommentReplies();
++
++        final boolean hasReplies = item.getReplies() != null;
++        repliesButton.setOnClickListener(hasReplies ? v -> openCommentReplies(item) : null);
++        repliesButton.setVisibility(hasReplies ? View.VISIBLE : View.GONE);
++        ((RelativeLayout.LayoutParams) itemThumbsUpView.getLayoutParams()).topMargin =
++                hasReplies ? 0 : DeviceUtils.dpToPx(6, context);
++        final CommentReplies.State state =
++                replies == null ? CommentReplies.State.CLOSED : replies.state(item);
++        if (!hasReplies) {
++            repliesButton.setText("");
++        } else if (state == CommentReplies.State.LOADING) {
++            repliesButton.setText(R.string.music_loading);
++        } else if (state == CommentReplies.State.OPEN) {
++            repliesButton.setText(R.string.comments_hide_replies);
++        } else {
++            repliesButton.setText(Localization.replyCount(context, item.getReplyCount()));
++        }
++
++        final CommentsInfoItem thread = replies == null ? null : replies.threadToContinue(item);
++        moreRepliesButton.setVisibility(thread == null ? View.GONE : View.VISIBLE);
++        if (thread != null) {
++            moreRepliesButton.setText(replies.isLoadingMore(thread)
++                    ? R.string.music_loading : R.string.comments_more_replies);
++            moreRepliesButton.setOnClickListener(v -> replies.loadMore(thread));
++        }
++
++        // replies are smaller and start below the text of their comment
++        final int depth = replies == null ? 0 : replies.depth(item);
++        final ViewGroup.LayoutParams avatar = itemThumbnailView.getLayoutParams();
++        avatar.width = DeviceUtils.dpToPx(depth > 0 ? REPLY_AVATAR_DP : AVATAR_DP, context);
++        avatar.height = avatar.width;
++        itemThumbnailView.setLayoutParams(avatar);
++        final int side = ImageStrategy.shouldLoadImages()
++                ? commentVerticalPadding : commentHorizontalPadding;
++        itemRoot.setPaddingRelative(
++                side + DeviceUtils.dpToPx(INDENTATION_DP * Math.min(depth, 2), context),
++                commentVerticalPadding, side, commentVerticalPadding);
++    }
++
+     private void openCommentAuthor(@NonNull final CommentsInfoItem item) {
+         NavigationHelper.openCommentAuthorIfPresent((FragmentActivity) itemBuilder.getContext(),
+                 item);
+     }
+ 
+     private void openCommentReplies(@NonNull final CommentsInfoItem item) {
++        if (itemBuilder.getCommentReplies() != null) {
++            itemBuilder.getCommentReplies().toggle(item);
++            return;
++        }
+         NavigationHelper.openCommentRepliesFragment((FragmentActivity) itemBuilder.getContext(),
+                 item);
+     }
 diff --git a/app/src/main/java/org/schabi/newpipe/info_list/holder/StreamCardInfoItemHolder.java b/app/src/main/java/org/schabi/newpipe/info_list/holder/StreamCardInfoItemHolder.java
 index 807bad6e0..d5272630f 100644
 --- a/app/src/main/java/org/schabi/newpipe/info_list/holder/StreamCardInfoItemHolder.java
@@ -1317,10 +1831,10 @@ index 000000000..f478a518e
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/MusicActions.kt b/app/src/main/java/org/schabi/newpipe/music/MusicActions.kt
 new file mode 100644
-index 000000000..1ca734384
+index 000000000..2febd63ef
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/music/MusicActions.kt
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,172 @@
 +package org.schabi.newpipe.music
 +
 +import android.content.Context
@@ -1345,6 +1859,7 @@ index 000000000..1ca734384
 +import org.schabi.newpipe.player.PlayerService
 +import org.schabi.newpipe.player.PlayerType
 +import org.schabi.newpipe.player.playqueue.MusicPlayQueue
++import org.schabi.newpipe.player.playqueue.MusicPlayQueue.Origin
 +import org.schabi.newpipe.util.DeviceUtils
 +import org.schabi.newpipe.util.ExtractorHelper
 +import org.schabi.newpipe.util.NavigationHelper
@@ -1353,17 +1868,18 @@ index 000000000..1ca734384
 +/** What can be done with songs, shared by all the screens of the module. */
 +object MusicActions {
 +
-+    /** @param suggestedFor id of the playlist these songs could be added to while they play */
++    /** @param playlist id of the playlist of the library these songs are from or suggested for */
 +    fun play(
 +        context: Context,
 +        songs: List<Song>,
 +        index: Int = 0,
-+        suggestedFor: String? = null
++        origin: Origin = Origin.SONGS,
++        playlist: String? = null
 +    ) {
 +        if (songs.isEmpty()) {
 +            return
 +        }
-+        send(context, songs, index, PlayerIntentType.AllOthers, suggestedFor)
++        send(context, songs, index, PlayerIntentType.AllOthers, origin, playlist)
 +    }
 +
 +    private fun send(
@@ -1371,9 +1887,10 @@ index 000000000..1ca734384
 +        songs: List<Song>,
 +        index: Int,
 +        type: PlayerIntentType,
-+        suggestedFor: String? = null
++        origin: Origin = Origin.SONGS,
++        playlist: String? = null
 +    ) {
-+        val queue = MusicPlayQueue(songs.map(Song::toStreamInfoItem), index, suggestedFor)
++        val queue = MusicPlayQueue(songs.map(Song::toStreamInfoItem), index, origin, playlist)
 +        val intent = NavigationHelper
 +            .getPlayerIntent(context, PlayerService::class.java, queue, type)
 +            .putExtra(Player.PLAYER_TYPE, PlayerType.AUDIO)
@@ -1492,10 +2009,10 @@ index 000000000..1ca734384
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/MusicActivity.kt b/app/src/main/java/org/schabi/newpipe/music/MusicActivity.kt
 new file mode 100644
-index 000000000..11fbc4673
+index 000000000..a17cbf22e
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/music/MusicActivity.kt
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,355 @@
 +package org.schabi.newpipe.music
 +
 +import android.content.Context
@@ -1723,7 +2240,9 @@ index 000000000..11fbc4673
 +
 +    private fun showSuggested() {
 +        val current = song
-+        val id = (connection.player?.playQueue as? MusicPlayQueue)?.suggestedFor
++        val id = (connection.player?.playQueue as? MusicPlayQueue)
++            ?.takeIf { current != null && it.isSuggested(current.url) }
++            ?.playlist
 +        val list = id?.let { MusicLibrary.get().playlists.find { list -> list.id == it } }
 +        suggestedFor = list
 +        val add = binding.nowPlaying.playerAdd
@@ -2113,10 +2632,10 @@ index 000000000..38e5c0862
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/MusicPages.kt b/app/src/main/java/org/schabi/newpipe/music/MusicPages.kt
 new file mode 100644
-index 000000000..4deef2437
+index 000000000..4ae958f94
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/music/MusicPages.kt
-@@ -0,0 +1,705 @@
+@@ -0,0 +1,715 @@
 +package org.schabi.newpipe.music
 +
 +import android.os.Bundle
@@ -2150,6 +2669,7 @@ index 000000000..4deef2437
 +import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
 +import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 +import org.schabi.newpipe.extractor.stream.StreamInfoItem
++import org.schabi.newpipe.player.playqueue.MusicPlayQueue.Origin
 +import org.schabi.newpipe.util.ExtractorHelper
 +
 +private val SERVICE = ServiceList.YouTube.serviceId
@@ -2193,11 +2713,15 @@ index 000000000..4deef2437
 +        )
 +    }
 +
-+    protected fun songRows(songs: List<Song>, removeFrom: String? = null) = songs.mapIndexed { index, song ->
++    protected fun songRows(
++        songs: List<Song>,
++        origin: Origin = Origin.SONGS,
++        playlist: String? = null
++    ) = songs.mapIndexed { index, song ->
 +        MusicRow.SongRow(
 +            song,
-+            onMenu = { MusicActions.showMenu(music, it, song, removeFrom) },
-+            onClick = { MusicActions.play(music, songs, index) }
++            onMenu = { MusicActions.showMenu(music, it, song, playlist) },
++            onClick = { MusicActions.play(music, songs, index, origin, playlist) }
 +        )
 +    }
 +
@@ -2669,6 +3193,7 @@ index 000000000..4deef2437
 +        ) {
 +            loadingSuggestions = false
 +            suggestions = it
++            Recommender.setShown(id, it)
 +            refresh()
 +        }
 +    }
@@ -2687,7 +3212,7 @@ index 000000000..4deef2437
 +        if (songs.isEmpty()) {
 +            return listOf(header, MusicRow.Buttons(listOf(more)))
 +        }
-+        val play = R.string.music_play to { MusicActions.play(music, songs, 0, list.id) }
++        val play = R.string.music_play to { MusicActions.play(music, songs, 0, Origin.SUGGESTIONS, list.id) }
 +        return listOf(header, MusicRow.Buttons(listOf(play, more))) +
 +            songs.take(SHOWN_SUGGESTIONS).mapIndexed { index, song ->
 +                MusicRow.SongRow(
@@ -2698,7 +3223,9 @@ index 000000000..4deef2437
 +                            data.withPlaylist(list.id) { it.plus(listOf(song)) }
 +                        }
 +                    },
-+                    onClick = { MusicActions.play(music, songs, index, list.id) }
++                    onClick = {
++                        MusicActions.play(music, songs, index, Origin.SUGGESTIONS, list.id)
++                    }
 +                )
 +            }
 +    }
@@ -2797,11 +3324,13 @@ index 000000000..4deef2437
 +            return listOf(MusicRow.Message(getString(R.string.music_empty)))
 +        }
 +        val buttons = listOfNotNull(
-+            R.string.music_play to { MusicActions.play(music, songs) },
-+            R.string.music_shuffle to { MusicActions.play(music, songs.shuffled()) },
++            R.string.music_play to { MusicActions.play(music, songs, 0, Origin.LIST, playlist) },
++            R.string.music_shuffle to {
++                MusicActions.play(music, songs.shuffled(), 0, Origin.LIST, playlist)
++            },
 +            extraButton
 +        )
-+        return listOf(MusicRow.Buttons(buttons)) + songRows(songs, playlist)
++        return listOf(MusicRow.Buttons(buttons)) + songRows(songs, Origin.LIST, playlist)
 +    }
 +
 +    companion object {
@@ -3033,6 +3562,95 @@ index 000000000..868ef6697
 +    addView(chip)
 +    return chip
 +}
+diff --git a/app/src/main/java/org/schabi/newpipe/music/PlaylistContinuation.kt b/app/src/main/java/org/schabi/newpipe/music/PlaylistContinuation.kt
+new file mode 100644
+index 000000000..b42504f1a
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/music/PlaylistContinuation.kt
+@@ -0,0 +1,83 @@
++package org.schabi.newpipe.music
++
++import com.google.android.exoplayer2.Player.REPEAT_MODE_OFF
++import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers
++import io.reactivex.rxjava3.core.Flowable
++import io.reactivex.rxjava3.core.Single
++import io.reactivex.rxjava3.disposables.Disposable
++import io.reactivex.rxjava3.schedulers.Schedulers
++import java.util.concurrent.TimeUnit
++import org.schabi.newpipe.player.Player
++import org.schabi.newpipe.player.playqueue.MusicPlayQueue
++import org.schabi.newpipe.player.playqueue.PlayQueue
++
++/**
++ * When the songs of a list are about to end, adds its suggestions to the queue, so that music goes
++ * on. Must be used in the main thread.
++ */
++class PlaylistContinuation(private val player: Player) {
++    private var loading: Disposable? = null
++    private var loadingFor: PlayQueue? = null
++
++    /** To be called whenever something changes in the queue. */
++    fun check() {
++        val queue = player.playQueue as? MusicPlayQueue
++        if (loadingFor != null && loadingFor !== queue) {
++            stop()
++        }
++        if (queue == null || loadingFor != null || !isNeeded(queue, player.repeatMode)) {
++            return
++        }
++        loadingFor = queue
++        val songs = queue.streams.mapNotNull(Song::from)
++        val own = songs.filterNot { queue.isSuggested(it.url) }
++        loading = Single
++            .fromCallable { Recommender.toContinue(MusicLibrary.get(), queue.playlist, own, songs) }
++            .subscribeOn(Schedulers.io())
++            .retryWhen { errors ->
++                errors.zipWith(Flowable.range(1, RETRIES + 1)) { error, attempt -> error to attempt }
++                    .flatMap { (error, attempt) ->
++                        if (attempt > RETRIES) {
++                            Flowable.error(error)
++                        } else {
++                            Flowable.timer(attempt * RETRY_SECONDS, TimeUnit.SECONDS)
++                        }
++                    }
++            }
++            .observeOn(AndroidSchedulers.mainThread())
++            .subscribe({
++                loadingFor = null
++                add(queue, it)
++            }) {
++                // it will be tried again with the next change
++                loadingFor = null
++            }
++    }
++
++    private fun add(queue: MusicPlayQueue, songs: List<Song>) {
++        if (player.playQueue !== queue || songs.isEmpty() || !isNeeded(queue, player.repeatMode)) {
++            return
++        }
++        val hasEnded = player.currentState == Player.STATE_COMPLETED &&
++            queue.index == queue.size() - 1
++        queue.appendSuggestions(songs.map(Song::toStreamInfoItem))
++        if (hasEnded) {
++            queue.offsetIndex(1)
++        }
++    }
++
++    fun stop() {
++        loading?.dispose()
++        loading = null
++        loadingFor = null
++    }
++
++    companion object {
++        private const val RETRIES = 3
++        private const val RETRY_SECONDS = 4L
++
++        /** Asks for them while the last but one is playing, to have them ready in time. */
++        fun isNeeded(queue: MusicPlayQueue, repeatMode: Int) = queue.continues() &&
++            repeatMode == REPEAT_MODE_OFF && !queue.isEmpty && queue.index >= queue.size() - 2
++    }
++}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/PlaylistCover.kt b/app/src/main/java/org/schabi/newpipe/music/PlaylistCover.kt
 new file mode 100644
 index 000000000..6e44033a7
@@ -3080,14 +3698,15 @@ index 000000000..6e44033a7
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/Recommender.kt b/app/src/main/java/org/schabi/newpipe/music/Recommender.kt
 new file mode 100644
-index 000000000..c55353fec
+index 000000000..130219f93
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/music/Recommender.kt
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,167 @@
 +package org.schabi.newpipe.music
 +
 +import java.util.Locale
 +import java.util.concurrent.Callable
++import java.util.concurrent.ConcurrentHashMap
 +import java.util.concurrent.Executors
 +import kotlin.math.ln
 +import kotlin.math.pow
@@ -3102,6 +3721,7 @@ index 000000000..c55353fec
 +    private const val MAX_PER_ARTIST = 3
 +    private const val HALF_LIFE_DAYS = 30.0
 +    private const val MILLIS_PER_DAY = 24 * 60 * 60 * 1000.0
++    private const val CONTINUATION = 25
 +    private const val LONGEST_SONG = 12 * 60L
 +
 +    class Taste(val songs: Map<Song, Double>) {
@@ -3178,6 +3798,40 @@ index 000000000..c55353fec
 +        val seeds = pickSeeds(playlist.songs.associateWith { 1.0 }, SEEDS)
 +        // what fits is told by the playlist, not by everything else the user listens to
 +        return rank(radios(seeds), Taste(playlist.songs.associateWith { 1.0 }), playlist.songs)
++    }
++
++    /** The last suggestions that were shown for each playlist of the library. */
++    private val shownFor = ConcurrentHashMap<String, List<Song>>()
++
++    fun setShown(playlist: String, songs: List<Song>) {
++        shownFor[playlist] = songs
++    }
++
++    /**
++     * Must be called in the background. What to play after a list: the suggestions that were shown
++     * for it, or others if they were not loaded or have already been played.
++     *
++     * @param playlist id of the list, if it is in the library
++     * @param songs    the songs of the list, used if it is not there
++     * @param queue    all the songs that are not to be repeated
++     */
++    fun toContinue(
++        data: MusicData,
++        playlist: String?,
++        songs: List<Song>,
++        queue: List<Song>
++    ): List<Song> {
++        val list = data.playlists.find { it.id == playlist && it.songs.isNotEmpty() }
++            ?: MusicPlaylist("", "", songs.ifEmpty { queue })
++        val known = queue + list.songs
++        val shown = without(playlist?.let(shownFor::get).orEmpty(), known)
++        return shown.ifEmpty { without(forPlaylist(data, list), known) }.take(CONTINUATION)
++    }
++
++    private fun without(songs: List<Song>, known: List<Song>): List<Song> {
++        val ids = known.mapTo(HashSet(), Song::id)
++        val versions = known.mapTo(HashSet(), ::versionKey)
++        return songs.filter { it.id !in ids && versionKey(it) !in versions }
 +    }
 +
 +    private fun radios(seeds: List<Song>): List<List<Song>> {
@@ -3487,18 +4141,35 @@ index 000000000..7b8f88f8f
 +    private fun notifyChange() = listener.onPlayerChanged(player)
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/player/Player.java b/app/src/main/java/org/schabi/newpipe/player/Player.java
-index 39bdb7fb1..237070d96 100644
+index 39bdb7fb1..46a98f227 100644
 --- a/app/src/main/java/org/schabi/newpipe/player/Player.java
 +++ b/app/src/main/java/org/schabi/newpipe/player/Player.java
-@@ -95,6 +95,7 @@ import org.schabi.newpipe.extractor.stream.StreamType;
+@@ -56,6 +56,7 @@ import android.content.SharedPreferences;
+ import android.graphics.Bitmap;
+ import android.media.AudioManager;
+ import android.support.v4.media.session.MediaSessionCompat;
++import android.os.SystemClock;
+ import android.util.Log;
+ import android.view.LayoutInflater;
+ 
+@@ -80,6 +81,7 @@ import com.google.android.exoplayer2.text.CueGroup;
+ import com.google.android.exoplayer2.trackselection.DefaultTrackSelector;
+ import com.google.android.exoplayer2.trackselection.MappingTrackSelector;
+ import com.google.android.exoplayer2.upstream.DefaultBandwidthMeter;
++import com.google.android.exoplayer2.upstream.HttpDataSource;
+ import com.google.android.exoplayer2.video.VideoSize;
+ 
+ import org.schabi.newpipe.MainActivity;
+@@ -95,6 +97,8 @@ import org.schabi.newpipe.extractor.stream.StreamType;
  import org.schabi.newpipe.extractor.stream.VideoStream;
  import org.schabi.newpipe.fragments.detail.VideoDetailFragment;
  import org.schabi.newpipe.local.history.HistoryRecordManager;
 +import org.schabi.newpipe.music.MusicLibrary;
++import org.schabi.newpipe.music.PlaylistContinuation;
  import org.schabi.newpipe.player.event.PlayerEventListener;
  import org.schabi.newpipe.player.event.PlayerServiceEventListener;
  import org.schabi.newpipe.player.helper.AudioReactor;
-@@ -107,6 +108,7 @@ import org.schabi.newpipe.player.mediasession.MediaSessionPlayerUi;
+@@ -107,6 +111,7 @@ import org.schabi.newpipe.player.mediasession.MediaSessionPlayerUi;
  import org.schabi.newpipe.player.notification.NotificationPlayerUi;
  import org.schabi.newpipe.player.playback.MediaSourceManager;
  import org.schabi.newpipe.player.playback.PlaybackListener;
@@ -3506,7 +4177,142 @@ index 39bdb7fb1..237070d96 100644
  import org.schabi.newpipe.player.playqueue.PlayQueue;
  import org.schabi.newpipe.player.playqueue.PlayQueueItem;
  import org.schabi.newpipe.player.playqueue.SinglePlayQueue;
-@@ -1859,11 +1861,18 @@ public final class Player implements PlaybackListener, Listener {
+@@ -121,12 +126,14 @@ import org.schabi.newpipe.player.ui.PopupPlayerUi;
+ import org.schabi.newpipe.player.ui.VideoPlayerUi;
+ import org.schabi.newpipe.util.DependentPreferenceHelper;
+ import org.schabi.newpipe.util.ExtractorHelper;
++import org.schabi.newpipe.util.InfoCache;
+ import org.schabi.newpipe.util.ListHelper;
+ import org.schabi.newpipe.util.NavigationHelper;
+ import org.schabi.newpipe.util.SerializedCache;
+ import org.schabi.newpipe.util.StreamTypeUtil;
+ import org.schabi.newpipe.util.image.CoilHelper;
+ 
++import java.net.HttpURLConnection;
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.Optional;
+@@ -175,6 +182,8 @@ public final class Player implements PlaybackListener, Listener {
+ 
+     public static final int PLAY_PREV_ACTIVATION_LIMIT_MILLIS = 5000; // 5 seconds
+     public static final int PROGRESS_LOOP_INTERVAL_MILLIS = 1000; // 1 second
++    private static final int MAX_STREAM_RENEWALS = 3;
++    private static final long STREAM_RENEWALS_PERIOD_MILLIS = 60_000; // 1 minute
+ 
+     /*//////////////////////////////////////////////////////////////////////////
+     // Other constants
+@@ -194,6 +203,9 @@ public final class Player implements PlaybackListener, Listener {
+ 
+     @Nullable
+     private MediaSourceManager playQueueManager;
++    private final PlaylistContinuation playlistContinuation = new PlaylistContinuation(this);
++    private int streamRenewals = 0;
++    private long lastStreamRenewal = 0;
+ 
+     @Nullable
+     private PlayQueueItem currentItem;
+@@ -674,6 +686,7 @@ public final class Player implements PlaybackListener, Listener {
+             Log.d(TAG, "destroyPlayer() called");
+         }
+         UIs.call(PlayerUi::destroyPlayer);
++        playlistContinuation.stop();
+ 
+         if (!exoPlayerIsNull()) {
+             simpleExoPlayer.removeListener(this);
+@@ -1147,7 +1160,10 @@ public final class Player implements PlaybackListener, Listener {
+         if (currentState == STATE_BLOCKED) {
+             changeState(STATE_BUFFERING);
+         }
+-        simpleExoPlayer.setMediaSource(mediaSource, false);
++        // the index changes when an item is skipped due to an error: if the player kept the old
++        // one, the queue would go back to the item that failed
++        simpleExoPlayer.setMediaSources(List.of(mediaSource),
++                playQueue == null ? 0 : playQueue.getIndex(), C.TIME_UNSET);
+         simpleExoPlayer.prepare();
+     }
+ 
+@@ -1249,6 +1265,7 @@ public final class Player implements PlaybackListener, Listener {
+         if (playQueue.getIndex() < playQueue.size() - 1) {
+             playQueue.offsetIndex(+1);
+         }
++        playlistContinuation.check();
+         if (isProgressLoopRunning()) {
+             stopProgressLoop();
+         }
+@@ -1294,6 +1311,7 @@ public final class Player implements PlaybackListener, Listener {
+         }
+         UIs.call(playerUi -> playerUi.onRepeatModeChanged(repeatMode));
+         notifyPlaybackUpdateToListeners();
++        playlistContinuation.check();
+     }
+ 
+     @Override
+@@ -1554,6 +1572,10 @@ public final class Player implements PlaybackListener, Listener {
+         saveStreamProgressState();
+         boolean isCatchableException = false;
+ 
++        if (renewStreams(error)) {
++            return;
++        }
++
+         switch (error.errorCode) {
+             case ERROR_CODE_BEHIND_LIVE_WINDOW:
+                 isCatchableException = true;
+@@ -1602,6 +1624,45 @@ public final class Player implements PlaybackListener, Listener {
+         }
+     }
+ 
++    /**
++     * YouTube may refuse to give the rest of a stream. Asking for its address again and continuing
++     * at the same position usually works, so the item is only skipped if it keeps happening.
++     *
++     * @param error what the player failed with
++     * @return whether playback is being recovered from that error
++     */
++    private boolean renewStreams(@NonNull final PlaybackException error) {
++        if (!(error.getCause() instanceof HttpDataSource.InvalidResponseCodeException)
++                || ((HttpDataSource.InvalidResponseCodeException) error.getCause()).responseCode
++                != HttpURLConnection.HTTP_FORBIDDEN
++                || exoPlayerIsNull() || playQueue == null || playQueue.getItem() == null) {
++            return false;
++        }
++
++        final long now = SystemClock.elapsedRealtime();
++        if (now - lastStreamRenewal > STREAM_RENEWALS_PERIOD_MILLIS) {
++            streamRenewals = 0;
++        }
++        if (streamRenewals >= MAX_STREAM_RENEWALS) {
++            streamRenewals = 0;
++            return false;
++        }
++        lastStreamRenewal = now;
++        streamRenewals++;
++
++        // the next item could be the one that failed, since it is loaded in advance
++        for (int i = playQueue.getIndex(); i <= playQueue.getIndex() + 1; i++) {
++            final PlayQueueItem item = playQueue.getItem(i);
++            if (item != null) {
++                InfoCache.getInstance().removeInfo(item.getServiceId(), item.getUrl(),
++                        InfoCache.Type.STREAM);
++            }
++        }
++        setRecovery();
++        reloadPlayQueueManager();
++        return true;
++    }
++
+     private void createErrorNotification(@NonNull final PlaybackException error) {
+         final ErrorInfo errorInfo;
+         if (currentMetadata == null) {
+@@ -1679,6 +1740,7 @@ public final class Player implements PlaybackListener, Listener {
+                 || !currentItem.getUrl().equals(item.getUrl());
+ 
+         currentItem = item;
++        playlistContinuation.check();
+ 
+         if (playQueueIndex != playQueue.getIndex()) {
+             // wrong window (this should be impossible, as this method is called with
+@@ -1859,11 +1921,18 @@ public final class Player implements PlaybackListener, Listener {
      //region StreamInfo history: views and progress
  
      private void registerStreamViewed() {
@@ -3525,6 +4331,109 @@ index 39bdb7fb1..237070d96 100644
          getCurrentStreamInfo().ifPresent(info -> {
              if (!prefs.getBoolean(context.getString(R.string.enable_watch_history_key), true)) {
                  return;
+@@ -2013,6 +2082,7 @@ public final class Player implements PlaybackListener, Listener {
+     public void onPlayQueueEdited() {
+         notifyPlaybackUpdateToListeners();
+         UIs.call(PlayerUi::onPlayQueueEdited);
++        playlistContinuation.check();
+     }
+ 
+     @Override // own playback listener
+diff --git a/app/src/main/java/org/schabi/newpipe/player/helper/LimitedStreams.kt b/app/src/main/java/org/schabi/newpipe/player/helper/LimitedStreams.kt
+new file mode 100644
+index 000000000..5e07be55e
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/player/helper/LimitedStreams.kt
+@@ -0,0 +1,89 @@
++package org.schabi.newpipe.player.helper
++
++import android.net.Uri
++import com.google.android.exoplayer2.upstream.DataSpec
++import com.google.android.exoplayer2.upstream.HttpDataSource
++import io.reactivex.rxjava3.core.Single
++import java.io.IOException
++import java.util.Collections
++import java.util.WeakHashMap
++import org.schabi.newpipe.extractor.ServiceList
++import org.schabi.newpipe.extractor.stream.DeliveryMethod
++import org.schabi.newpipe.extractor.stream.StreamInfo
++import org.schabi.newpipe.extractor.stream.StreamType
++import org.schabi.newpipe.player.datasource.YoutubeHttpDataSource
++import org.schabi.newpipe.util.ExtractorHelper
++
++/**
++ * YouTube sometimes answers with streams that can only be read up to about the first megabyte, and
++ * gives HTTP errors 403 for the rest: playback breaks after a while, or when seeking. It happens at
++ * random and to all the streams of an answer, so it is enough to try with one, and ask again.
++ */
++object LimitedStreams {
++    private const val MAX_ATTEMPTS = 4
++
++    /** All of the streams shorter than this can be read, even if they are limited. */
++    private const val LIMIT_BYTES = 1_000_000L
++    private const val TIMEOUT_MILLIS = 4000
++    private const val FORBIDDEN = 403
++
++    /** The ones known to be fine, since the same info is used every time a song is loaded. */
++    private val checked: MutableSet<StreamInfo> =
++        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
++
++    /** Like [ExtractorHelper.getStreamInfo], but avoiding limited streams. */
++    @JvmStatic
++    fun load(serviceId: Int, url: String): Single<StreamInfo> = load(::isLimited) { force -> ExtractorHelper.getStreamInfo(serviceId, url, force) }
++
++    internal fun load(
++        isLimited: (StreamInfo) -> Boolean,
++        attempt: Int = 1,
++        getInfo: (force: Boolean) -> Single<StreamInfo>
++    ): Single<StreamInfo> = getInfo(attempt > 1).flatMap { info ->
++        if (attempt < MAX_ATTEMPTS && isLimited(info)) {
++            // some of the stream is better than nothing
++            load(isLimited, attempt + 1, getInfo).onErrorReturnItem(info)
++        } else {
++            Single.just(info)
++        }
++    }
++
++    private fun isLimited(info: StreamInfo): Boolean {
++        if (info in checked) {
++            return false
++        }
++        val (url, size) = streamToTry(info) ?: return false
++        val source = YoutubeHttpDataSource.Factory()
++            .setRangeParameterEnabled(true)
++            .setRnParameterEnabled(true)
++            .setConnectTimeoutMs(TIMEOUT_MILLIS)
++            .setReadTimeoutMs(TIMEOUT_MILLIS)
++            .createDataSource()
++        try {
++            source.open(DataSpec(Uri.parse(url), size - 2, 2))
++            checked.add(info)
++        } catch (e: HttpDataSource.InvalidResponseCodeException) {
++            return e.responseCode == FORBIDDEN
++        } catch (e: IOException) {
++            // the player will tell if there is some problem with the network
++            return false
++        } finally {
++            runCatching { source.close() }
++        }
++        return false
++    }
++
++    /** The address and the size of the smallest stream that would be affected. */
++    internal fun streamToTry(info: StreamInfo): Pair<String, Long>? {
++        if (info.serviceId != ServiceList.YouTube.serviceId ||
++            info.streamType !in listOf(StreamType.VIDEO_STREAM, StreamType.AUDIO_STREAM)
++        ) {
++            return null
++        }
++        return (info.audioStreams + info.videoOnlyStreams)
++            .filter { it.isUrl && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
++            .map { it.content to (it.itagItem?.contentLength ?: 0) }
++            .filter { it.second > LIMIT_BYTES * 11 / 10 }
++            .minByOrNull { it.second }
++    }
++}
 diff --git a/app/src/main/java/org/schabi/newpipe/player/notification/NotificationUtil.java b/app/src/main/java/org/schabi/newpipe/player/notification/NotificationUtil.java
 index be98abb7a..771864db9 100644
 --- a/app/src/main/java/org/schabi/newpipe/player/notification/NotificationUtil.java
@@ -3554,10 +4463,10 @@ index be98abb7a..771864db9 100644
              return NavigationHelper.getPlayQueueActivityIntent(player.getContext());
 diff --git a/app/src/main/java/org/schabi/newpipe/player/playqueue/MusicPlayQueue.java b/app/src/main/java/org/schabi/newpipe/player/playqueue/MusicPlayQueue.java
 new file mode 100644
-index 000000000..6a932a8a5
+index 000000000..f53c2e2e3
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/player/playqueue/MusicPlayQueue.java
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,82 @@
 +package org.schabi.newpipe.player.playqueue;
 +
 +import androidx.annotation.NonNull;
@@ -3565,7 +4474,9 @@ index 000000000..6a932a8a5
 +
 +import org.schabi.newpipe.extractor.stream.StreamInfoItem;
 +
++import java.util.HashSet;
 +import java.util.List;
++import java.util.Set;
 +import java.util.stream.Collectors;
 +
 +/**
@@ -3573,32 +4484,212 @@ index 000000000..6a932a8a5
 + * songs do not end up in the video history.
 + */
 +public final class MusicPlayQueue extends PlayQueue {
-+    /** The id of the playlist these songs were suggested for, if they were. */
++    /** Where the songs of a queue come from. */
++    public enum Origin {
++        /** Songs that are not in a list, such as search results. */
++        SONGS,
++        /** The songs of a list, which continue with its suggestions. */
++        LIST,
++        /** Songs suggested for a list, which continue with more of them. */
++        SUGGESTIONS,
++    }
++
++    private final Origin origin;
++    /** The id of the playlist of the library these songs are from, or were suggested for. */
 +    @Nullable
-+    private final String suggestedFor;
++    private final String playlist;
++    /** The URLs of the songs that are not in the list, but were suggested for it. */
++    private final Set<String> suggested = new HashSet<>();
 +
 +    public MusicPlayQueue(@NonNull final List<StreamInfoItem> songs,
 +                          final int index,
-+                          @Nullable final String suggestedFor) {
-+        super(index, songs.stream().map(PlayQueueItem::new).collect(Collectors.toList()));
-+        this.suggestedFor = suggestedFor;
++                          @NonNull final Origin origin,
++                          @Nullable final String playlist) {
++        super(index, toItems(songs));
++        this.origin = origin;
++        this.playlist = playlist;
++        if (origin == Origin.SUGGESTIONS) {
++            songs.forEach(song -> suggested.add(song.getUrl()));
++        }
++    }
++
++    private static List<PlayQueueItem> toItems(final List<StreamInfoItem> songs) {
++        return songs.stream().map(PlayQueueItem::new).collect(Collectors.toList());
++    }
++
++    /**
++     * @return whether suggestions have to be played after the last song
++     */
++    public boolean continues() {
++        return origin != Origin.SONGS;
 +    }
 +
 +    @Nullable
-+    public String getSuggestedFor() {
-+        return suggestedFor;
++    public String getPlaylist() {
++        return playlist;
++    }
++
++    public boolean isSuggested(@NonNull final String url) {
++        return suggested.contains(url);
++    }
++
++    public void appendSuggestions(@NonNull final List<StreamInfoItem> songs) {
++        songs.forEach(song -> suggested.add(song.getUrl()));
++        append(toItems(songs));
 +    }
 +
 +    @Override
 +    public boolean isComplete() {
++        // suggestions are added while the last songs play, there is no need to wait for them
 +        return true;
 +    }
 +
 +    @Override
 +    public void fetch() {
-+        // all songs are already known
++        // see PlaylistContinuation
 +    }
 +}
+diff --git a/app/src/main/java/org/schabi/newpipe/player/playqueue/PlayQueueItem.java b/app/src/main/java/org/schabi/newpipe/player/playqueue/PlayQueueItem.java
+index d1d897c39..5537a4523 100644
+--- a/app/src/main/java/org/schabi/newpipe/player/playqueue/PlayQueueItem.java
++++ b/app/src/main/java/org/schabi/newpipe/player/playqueue/PlayQueueItem.java
+@@ -7,7 +7,7 @@ import org.schabi.newpipe.extractor.Image;
+ import org.schabi.newpipe.extractor.stream.StreamInfo;
+ import org.schabi.newpipe.extractor.stream.StreamInfoItem;
+ import org.schabi.newpipe.extractor.stream.StreamType;
+-import org.schabi.newpipe.util.ExtractorHelper;
++import org.schabi.newpipe.player.helper.LimitedStreams;
+ 
+ import java.io.Serializable;
+ import java.util.List;
+@@ -139,7 +139,7 @@ public class PlayQueueItem implements Serializable {
+ 
+     @NonNull
+     public Single<StreamInfo> getStream() {
+-        return ExtractorHelper.getStreamInfo(this.serviceId, this.url, false)
++        return LimitedStreams.load(this.serviceId, this.url)
+                 .subscribeOn(Schedulers.io())
+                 .doOnError(throwable -> error = throwable);
+     }
+diff --git a/app/src/main/java/org/schabi/newpipe/player/ui/MainPlayerUi.java b/app/src/main/java/org/schabi/newpipe/player/ui/MainPlayerUi.java
+index 5a0ef9074..391caa229 100644
+--- a/app/src/main/java/org/schabi/newpipe/player/ui/MainPlayerUi.java
++++ b/app/src/main/java/org/schabi/newpipe/player/ui/MainPlayerUi.java
+@@ -295,6 +295,11 @@ public final class MainPlayerUi extends VideoPlayerUi implements View.OnLayoutCh
+     protected void setupElementsVisibility() {
+         super.setupElementsVisibility();
+ 
++        // the views may come from the popup player
++        binding.popupCloseButton.setVisibility(View.GONE);
++        setControlShown(binding.playbackSpeed, true);
++        setControlShown(binding.qualityTextView, true);
++
+         closeItemsList();
+         showHideKodiButton();
+         binding.fullScreenButton.setVisibility(View.GONE);
+diff --git a/app/src/main/java/org/schabi/newpipe/player/ui/PopupPlayerUi.java b/app/src/main/java/org/schabi/newpipe/player/ui/PopupPlayerUi.java
+index 4dbbb471c..ecd51d063 100644
+--- a/app/src/main/java/org/schabi/newpipe/player/ui/PopupPlayerUi.java
++++ b/app/src/main/java/org/schabi/newpipe/player/ui/PopupPlayerUi.java
+@@ -59,6 +59,9 @@ public final class PopupPlayerUi extends VideoPlayerUi {
+      */
+     private static final float MAXIMUM_OPACITY_ALLOWED_FOR_S_AND_HIGHER = 0.8f;
+ 
++    private static final int MIN_WIDTH_WITH_SPEED_DP = 230;
++    private static final int MIN_WIDTH_WITH_QUALITY_DP = 185;
++
+     /*//////////////////////////////////////////////////////////////////////////
+     // Popup player
+     //////////////////////////////////////////////////////////////////////////*/
+@@ -101,6 +104,18 @@ public final class PopupPlayerUi extends VideoPlayerUi {
+         initPopupCloseOverlay();
+     }
+ 
++    @Override
++    protected void initListeners() {
++        super.initListeners();
++        binding.popupCloseButton.setOnClickListener(v -> closePopup());
++    }
++
++    @Override
++    protected void deinitListeners() {
++        super.deinitListeners();
++        binding.popupCloseButton.setOnClickListener(null);
++    }
++
+     @Override
+     BasePlayerGestureListener buildGestureListener() {
+         return new PopupPlayerGestureListener(this);
+@@ -121,6 +136,7 @@ public final class PopupPlayerUi extends VideoPlayerUi {
+ 
+         popupLayoutParams = retrievePopupLayoutParamsFromPrefs();
+         binding.surfaceView.setHeights(popupLayoutParams.height, popupLayoutParams.height);
++        fitControls(popupLayoutParams.width);
+ 
+         checkPopupPositionBounds();
+ 
+@@ -179,6 +195,7 @@ public final class PopupPlayerUi extends VideoPlayerUi {
+         binding.openInBrowser.setVisibility(View.GONE);
+         binding.switchMute.setVisibility(View.GONE);
+         binding.playerCloseButton.setVisibility(View.GONE);
++        binding.popupCloseButton.setVisibility(View.VISIBLE);
+         binding.topControls.bringToFront();
+         binding.topControls.setClickable(false);
+         binding.topControls.setFocusable(false);
+@@ -312,9 +329,22 @@ public final class PopupPlayerUi extends VideoPlayerUi {
+         popupLayoutParams.width = actualWidth;
+         popupLayoutParams.height = actualHeight;
+         binding.surfaceView.setHeights(popupLayoutParams.height, popupLayoutParams.height);
++        fitControls(actualWidth);
+         windowManager.updateViewLayout(binding.getRoot(), popupLayoutParams);
+     }
+ 
++    /**
++     * In small popups there is no room for everything: fullscreen and close come first.
++     *
++     * @param width the width of the popup
++     */
++    private void fitControls(final int width) {
++        setControlShown(binding.playbackSpeed,
++                width >= DeviceUtils.dpToPx(MIN_WIDTH_WITH_SPEED_DP, context));
++        setControlShown(binding.qualityTextView,
++                width >= DeviceUtils.dpToPx(MIN_WIDTH_WITH_QUALITY_DP, context));
++    }
++
+     @Override
+     protected float calculateMaxEndScreenThumbnailHeight(@NonNull final Bitmap bitmap) {
+         // no need for the end screen thumbnail to be resized on popup player: it's only needed
+diff --git a/app/src/main/java/org/schabi/newpipe/player/ui/VideoPlayerUi.java b/app/src/main/java/org/schabi/newpipe/player/ui/VideoPlayerUi.java
+index 65af3c44a..2684c56ec 100644
+--- a/app/src/main/java/org/schabi/newpipe/player/ui/VideoPlayerUi.java
++++ b/app/src/main/java/org/schabi/newpipe/player/ui/VideoPlayerUi.java
+@@ -33,6 +33,7 @@ import android.view.KeyEvent;
+ import android.view.Menu;
+ import android.view.MenuItem;
+ import android.view.View;
++import android.view.ViewGroup;
+ import android.widget.LinearLayout;
+ import android.widget.RelativeLayout;
+ import android.widget.SeekBar;
+@@ -430,6 +431,18 @@ public abstract class VideoPlayerUi extends PlayerUi implements SeekBar.OnSeekBa
+         deinitListeners();
+     }
+ 
++    /**
++     * Hides a control through its width, since its visibility depends on the stream.
++     *
++     * @param control the control
++     * @param shown   whether it can be seen, if the stream has it
++     */
++    protected static void setControlShown(@NonNull final View control, final boolean shown) {
++        final ViewGroup.LayoutParams params = control.getLayoutParams();
++        params.width = shown ? ViewGroup.LayoutParams.WRAP_CONTENT : 0;
++        control.setLayoutParams(params);
++    }
++
+     protected void setupElementsVisibility() {
+         setMuteButton(player.isMuted());
+         animateRotation(binding.moreOptionsButton, DEFAULT_CONTROLS_DURATION, 0);
 diff --git a/app/src/main/java/org/schabi/newpipe/settings/BackupRestoreSettingsFragment.java b/app/src/main/java/org/schabi/newpipe/settings/BackupRestoreSettingsFragment.java
 index 11c4daede..350bc4374 100644
 --- a/app/src/main/java/org/schabi/newpipe/settings/BackupRestoreSettingsFragment.java
@@ -4785,6 +5876,26 @@ index 000000000..45a23617b
 +    android:layout_width="match_parent"
 +    android:layout_height="wrap_content"
 +    android:textColor="?android:attr/textColorPrimary" />
+diff --git a/app/src/main/res/layout/list_comment_item.xml b/app/src/main/res/layout/list_comment_item.xml
+index 631ab204b..30c56e4eb 100644
+--- a/app/src/main/res/layout/list_comment_item.xml
++++ b/app/src/main/res/layout/list_comment_item.xml
+@@ -101,4 +101,15 @@
+         android:minHeight="0dp"
+         tools:text="543 replies" />
+ 
++    <Button
++        android:id="@+id/more_replies_button"
++        style="?android:attr/borderlessButtonStyle"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_below="@id/detail_thumbs_up_img_view"
++        android:layout_toEndOf="@id/itemThumbnailView"
++        android:minHeight="0dp"
++        android:text="@string/comments_more_replies"
++        android:visibility="gone" />
++
+ </RelativeLayout>
 diff --git a/app/src/main/res/layout/list_playlist_bookmark_item.xml b/app/src/main/res/layout/list_playlist_bookmark_item.xml
 index 10aa70837..a857c8c65 100644
 --- a/app/src/main/res/layout/list_playlist_bookmark_item.xml
@@ -5260,6 +6371,31 @@ index 0beee54d3..a7c0d01d3 100644
          android:id="@+id/itemDurationView"
          android:layout_width="wrap_content"
          android:layout_height="wrap_content"
+diff --git a/app/src/main/res/layout/player.xml b/app/src/main/res/layout/player.xml
+index c7cac3e80..728abce3e 100644
+--- a/app/src/main/res/layout/player.xml
++++ b/app/src/main/res/layout/player.xml
+@@ -396,6 +396,20 @@
+                         tools:ignore="RtlHardcoded"
+                         tools:visibility="visible" />
+ 
++                    <androidx.appcompat.widget.AppCompatImageButton
++                        android:id="@+id/popupCloseButton"
++                        android:layout_width="40dp"
++                        android:layout_height="40dp"
++                        android:background="?attr/selectableItemBackgroundBorderless"
++                        android:clickable="true"
++                        android:contentDescription="@string/close"
++                        android:focusable="true"
++                        android:padding="@dimen/player_main_buttons_padding"
++                        android:scaleType="fitCenter"
++                        android:src="@drawable/ic_close"
++                        android:visibility="gone"
++                        app:tint="@color/white" />
++
+                 </LinearLayout>
+ 
+             </LinearLayout>
 diff --git a/app/src/main/res/layout/toolbar_layout.xml b/app/src/main/res/layout/toolbar_layout.xml
 index d4e172978..81ca0c147 100644
 --- a/app/src/main/res/layout/toolbar_layout.xml
@@ -5580,10 +6716,10 @@ index 6f379984a..01032066a 100644
  </adaptive-icon>
 diff --git a/app/src/main/res/values-es/claudetube.xml b/app/src/main/res/values-es/claudetube.xml
 new file mode 100644
-index 000000000..244dbde70
+index 000000000..4349d9bcf
 --- /dev/null
 +++ b/app/src/main/res/values-es/claudetube.xml
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,14 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<resources>
 +    <string name="nav_playlists">Listas</string>
@@ -5595,6 +6731,8 @@ index 000000000..244dbde70
 +    <string name="update_ready_title">Actualización de Claudetube lista</string>
 +    <string name="update_ready_text">Toca para instalar la versión %s</string>
 +    <string name="music_loading">Cargando…</string>
++    <string name="comments_hide_replies">Ocultar respuestas</string>
++    <string name="comments_more_replies">Mostrar más respuestas</string>
 +</resources>
 diff --git a/app/src/main/res/values-es/claudetube_music.xml b/app/src/main/res/values-es/claudetube_music.xml
 new file mode 100644
@@ -5695,10 +6833,10 @@ index 7327ac145..937b90d56 100644
  </resources>
 diff --git a/app/src/main/res/values/claudetube.xml b/app/src/main/res/values/claudetube.xml
 new file mode 100644
-index 000000000..dd33f1a63
+index 000000000..2fcc3c1ab
 --- /dev/null
 +++ b/app/src/main/res/values/claudetube.xml
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,44 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<resources>
 +    <string name="nav_playlists">Playlists</string>
@@ -5740,6 +6878,8 @@ index 000000000..dd33f1a63
 +    <string name="update_ready_title">Claudetube update ready</string>
 +    <string name="update_ready_text">Tap to install version %s</string>
 +    <string name="music_loading">Loading…</string>
++    <string name="comments_hide_replies">Hide replies</string>
++    <string name="comments_more_replies">Show more replies</string>
 +</resources>
 diff --git a/app/src/main/res/values/claudetube_music.xml b/app/src/main/res/values/claudetube_music.xml
 new file mode 100644
@@ -6115,6 +7255,140 @@ index becd5c5c9..33cded832 100644
          android:title="@string/manual_update_title"
          app:singleLineTitle="false"
          app:iconSpaceReserved="false" />
+diff --git a/app/src/test/java/org/schabi/newpipe/fragments/list/comments/CommentRepliesTest.kt b/app/src/test/java/org/schabi/newpipe/fragments/list/comments/CommentRepliesTest.kt
+new file mode 100644
+index 000000000..ded893c2b
+--- /dev/null
++++ b/app/src/test/java/org/schabi/newpipe/fragments/list/comments/CommentRepliesTest.kt
+@@ -0,0 +1,128 @@
++package org.schabi.newpipe.fragments.list.comments
++
++import io.reactivex.rxjava3.android.plugins.RxAndroidPlugins
++import io.reactivex.rxjava3.core.Single
++import io.reactivex.rxjava3.plugins.RxJavaPlugins
++import io.reactivex.rxjava3.schedulers.Schedulers
++import java.io.IOException
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertSame
++import org.junit.Before
++import org.junit.Test
++import org.schabi.newpipe.extractor.InfoItem
++import org.schabi.newpipe.extractor.ListExtractor.InfoItemsPage
++import org.schabi.newpipe.extractor.Page
++import org.schabi.newpipe.extractor.comments.CommentsInfoItem
++import org.schabi.newpipe.fragments.list.comments.CommentReplies.State
++
++class CommentRepliesTest {
++    private fun comment(name: String, replies: String? = null) = CommentsInfoItem(0, "url", name).apply { this.replies = replies?.let(::Page) }
++
++    private val first = comment("first", "page1")
++    private val second = comment("second", "none")
++    private val nested = comment("b", "nested")
++    private val items = mutableListOf<InfoItem>(first, second)
++    private val pages = mapOf<String, InfoItemsPage<CommentsInfoItem>>(
++        "page1" to InfoItemsPage(listOf(comment("a"), nested), Page("page2"), emptyList()),
++        "page2" to InfoItemsPage(listOf(comment("c")), null, emptyList()),
++        "nested" to InfoItemsPage(listOf(comment("x")), null, emptyList()),
++        "none" to InfoItemsPage(emptyList(), null, emptyList())
++    )
++
++    /** What the screen shows, by applying only the changes it is told. */
++    private val shown = items.toMutableList()
++    private var fail = false
++    private var error: Throwable? = null
++
++    private val replies: CommentReplies = CommentReplies(
++        items,
++        object : CommentReplies.Changes {
++            override fun inserted(position: Int, count: Int) {
++                shown.addAll(position, items.subList(position, position + count))
++            }
++
++            override fun removed(position: Int, count: Int) = shown.subList(position, position + count).clear()
++
++            override fun changed(position: Int) = assertSame(shown[position], items[position])
++        },
++        { page ->
++            if (fail) Single.error(IOException()) else Single.just(pages.getValue(page.url))
++        },
++        { error = it }
++    )
++
++    @Before
++    fun runImmediately() {
++        RxAndroidPlugins.setInitMainThreadSchedulerHandler { Schedulers.trampoline() }
++        RxAndroidPlugins.setMainThreadSchedulerHandler { Schedulers.trampoline() }
++        RxJavaPlugins.setIoSchedulerHandler { Schedulers.trampoline() }
++    }
++
++    @After
++    fun reset() {
++        RxAndroidPlugins.reset()
++        RxJavaPlugins.reset()
++    }
++
++    private fun assertNames(vararg names: String) {
++        assertEquals(names.toList(), items.map { it.name })
++        assertEquals(items, shown)
++    }
++
++    @Test
++    fun `replies are inserted below their comment and removed`() {
++        replies.toggle(first)
++        assertNames("first", "a", "b", "second")
++        assertEquals(State.OPEN, replies.state(first))
++        assertEquals(listOf(0, 1, 1, 0), items.map(replies::depth))
++        assertEquals(listOf(first, second), replies.withoutReplies())
++        replies.toggle(first)
++        assertNames("first", "second")
++        assertEquals(State.CLOSED, replies.state(first))
++    }
++
++    @Test
++    fun `more replies are loaded after the last one`() {
++        replies.toggle(first)
++        assertNull(replies.threadToContinue(items[1]))
++        assertSame(first, replies.threadToContinue(items[2]))
++        replies.loadMore(first)
++        assertNames("first", "a", "b", "c", "second")
++        assertNull(replies.threadToContinue(items[3]))
++    }
++
++    @Test
++    fun `replies may have replies`() {
++        replies.toggle(first)
++        replies.toggle(nested)
++        assertNames("first", "a", "b", "x", "second")
++        assertEquals(2, replies.depth(items[3]))
++        assertSame(first, replies.threadToContinue(items[3]))
++        replies.loadMore(first)
++        assertNames("first", "a", "b", "x", "c", "second")
++        replies.toggle(first)
++        assertNames("first", "second")
++        replies.toggle(first)
++        assertEquals(State.CLOSED, replies.state(nested))
++    }
++
++    @Test
++    fun `comments without replies are closed again`() {
++        replies.toggle(second)
++        assertNames("first", "second")
++        assertEquals(State.CLOSED, replies.state(second))
++    }
++
++    @Test
++    fun `it can be retried after an error`() {
++        fail = true
++        replies.toggle(first)
++        assertEquals(State.CLOSED, replies.state(first))
++        assertEquals(IOException::class.java, error?.javaClass)
++        fail = false
++        replies.toggle(first)
++        assertNames("first", "a", "b", "second")
++    }
++}
 diff --git a/app/src/test/java/org/schabi/newpipe/local/playlist/PlaylistTransferTest.kt b/app/src/test/java/org/schabi/newpipe/local/playlist/PlaylistTransferTest.kt
 new file mode 100644
 index 000000000..6e8ca1fd4
@@ -6298,6 +7572,74 @@ index 000000000..55ed0b222
 +        assertEquals(listOf(song(1)), MusicLibrary.decode(MusicLibrary.encode(broken)).liked)
 +    }
 +}
+diff --git a/app/src/test/java/org/schabi/newpipe/music/PlaylistContinuationTest.kt b/app/src/test/java/org/schabi/newpipe/music/PlaylistContinuationTest.kt
+new file mode 100644
+index 000000000..20f5f2d95
+--- /dev/null
++++ b/app/src/test/java/org/schabi/newpipe/music/PlaylistContinuationTest.kt
+@@ -0,0 +1,62 @@
++package org.schabi.newpipe.music
++
++import com.google.android.exoplayer2.Player.REPEAT_MODE_ALL
++import com.google.android.exoplayer2.Player.REPEAT_MODE_OFF
++import com.google.android.exoplayer2.Player.REPEAT_MODE_ONE
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.schabi.newpipe.player.playqueue.MusicPlayQueue
++import org.schabi.newpipe.player.playqueue.MusicPlayQueue.Origin
++
++class PlaylistContinuationTest {
++    private fun songs(name: String, count: Int) = List(count) { Song("$name$it", "$name title $it", "$name artist $it", 200) }
++
++    private fun queue(size: Int, index: Int, origin: Origin = Origin.LIST) = MusicPlayQueue(songs("own", size).map(Song::toStreamInfoItem), index, origin, "list")
++
++    private fun needed(queue: MusicPlayQueue, repeat: Int = REPEAT_MODE_OFF) = PlaylistContinuation.isNeeded(queue, repeat)
++
++    @Test
++    fun `suggestions are needed only near the end`() {
++        assertFalse(needed(queue(5, 0)))
++        assertFalse(needed(queue(5, 2)))
++        assertTrue(needed(queue(5, 3)))
++        assertTrue(needed(queue(5, 4)))
++        assertTrue(needed(queue(1, 0)))
++        assertTrue(needed(queue(5, 4, Origin.SUGGESTIONS)))
++    }
++
++    @Test
++    fun `other queues and repeated lists do not continue`() {
++        assertFalse(needed(queue(5, 4, Origin.SONGS)))
++        assertFalse(needed(queue(5, 4), REPEAT_MODE_ALL))
++        assertFalse(needed(queue(5, 4), REPEAT_MODE_ONE))
++    }
++
++    @Test
++    fun `added songs are known to be suggestions, also when shuffled`() {
++        val queue = queue(3, 2)
++        queue.shuffle()
++        val added = songs("new", 4)
++        queue.appendSuggestions(added.map(Song::toStreamInfoItem))
++        val urls = queue.streams.map { it.url }
++        assertEquals(7, urls.size)
++        // the songs of the list are not mixed with the suggestions
++        assertTrue(urls.take(3).none(queue::isSuggested))
++        assertTrue(urls.drop(3).all(queue::isSuggested))
++        assertFalse(needed(queue))
++    }
++
++    @Test
++    fun `continues with the suggestions that were shown`() {
++        val own = songs("own", 3)
++        val shown = songs("shown", 40)
++        val data = MusicData(playlists = listOf(MusicPlaylist("shown list", "name", own)))
++        Recommender.setShown("shown list", own.take(1) + shown)
++        val first = Recommender.toContinue(data, "shown list", own, own)
++        assertEquals(shown.take(25), first)
++        val second = Recommender.toContinue(data, "shown list", own, own + first)
++        assertEquals(shown.drop(25), second)
++    }
++}
 diff --git a/app/src/test/java/org/schabi/newpipe/music/RecommenderTest.kt b/app/src/test/java/org/schabi/newpipe/music/RecommenderTest.kt
 new file mode 100644
 index 000000000..8856d98c5
@@ -6393,6 +7735,67 @@ index 000000000..8856d98c5
 +        assertEquals("Bohemian Rhapsody", clean("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen Official"))
 +        assertEquals("Help!", clean("Help! - Remastered 2009", "The Beatles"))
 +        assertEquals("Hello (Goodbye)", clean("Hello (Goodbye)", "Someone"))
++    }
++}
+diff --git a/app/src/test/java/org/schabi/newpipe/player/helper/LimitedStreamsTest.kt b/app/src/test/java/org/schabi/newpipe/player/helper/LimitedStreamsTest.kt
+new file mode 100644
+index 000000000..2d8a498e7
+--- /dev/null
++++ b/app/src/test/java/org/schabi/newpipe/player/helper/LimitedStreamsTest.kt
+@@ -0,0 +1,55 @@
++package org.schabi.newpipe.player.helper
++
++import io.reactivex.rxjava3.core.Single
++import java.io.IOException
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertSame
++import org.junit.Test
++import org.schabi.newpipe.extractor.stream.StreamInfo
++import org.schabi.newpipe.extractor.stream.StreamType
++
++class LimitedStreamsTest {
++    private val asked = mutableListOf<Boolean>()
++
++    private fun info(service: Int = 0, type: StreamType = StreamType.VIDEO_STREAM) = StreamInfo(service, "url", "url", type, "id", "name", 0)
++
++    private fun load(infos: List<StreamInfo>, limited: Set<StreamInfo>) = LimitedStreams.load({ it in limited }) { force ->
++        asked.add(force)
++        infos.getOrNull(asked.size - 1)?.let { Single.just(it) } ?: Single.error(IOException())
++    }.blockingGet()
++
++    @Test
++    fun `good streams are used at once and can come from the cache`() {
++        val good = info()
++        assertSame(good, load(listOf(good), emptySet()))
++        assertEquals(listOf(false), asked)
++    }
++
++    @Test
++    fun `limited streams are asked for again without the cache`() {
++        val (bad, worse, good) = List(3) { info() }
++        assertSame(good, load(listOf(bad, worse, good), setOf(bad, worse)))
++        assertEquals(listOf(false, true, true), asked)
++    }
++
++    @Test
++    fun `it stops asking when all are limited`() {
++        val bad = List(9) { info() }
++        assertSame(bad[3], load(bad, bad.toSet()))
++        assertEquals(4, asked.size)
++    }
++
++    @Test
++    fun `limited streams are kept if there are no others`() {
++        val bad = info()
++        assertSame(bad, load(listOf(bad), setOf(bad)))
++    }
++
++    @Test
++    fun `only recorded YouTube streams are tried`() {
++        assertNull(LimitedStreams.streamToTry(info(service = 1)))
++        assertNull(LimitedStreams.streamToTry(info(type = StreamType.LIVE_STREAM)))
++        assertNull(LimitedStreams.streamToTry(info()))
 +    }
 +}
 diff --git a/buildSrc/src/main/kotlin/ProjectConfig.kt b/buildSrc/src/main/kotlin/ProjectConfig.kt
