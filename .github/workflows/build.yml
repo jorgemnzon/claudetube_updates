@@ -135,7 +135,12 @@ jobs:
           key="$RUNNER_TEMP/key.p12"
           trap 'rm -f "$key"' EXIT
           stage="decoding the secret KEYSTORE_BASE64"
-          tr -d '[:space:]' <<< "$KEYSTORE_BASE64" | base64 -d > "$key"
+          encoded="$(tr -cd 'A-Za-z0-9+/=' <<< "$KEYSTORE_BASE64")"
+          if [[ "$encoded" != MII* ]]; then
+            echo "::error::KEYSTORE_BASE64 is not the key: it should begin with MII (it has ${#KEYSTORE_BASE64} characters)"
+            exit 1
+          fi
+          base64 -d <<< "$encoded" > "$key"
           stage="opening the key: KEYSTORE_BASE64 or KEYSTORE_PASSWORD is wrong"
           KEYSTORE_PASSWORD="$(tr -d '[:space:]' <<< "$KEYSTORE_PASSWORD")"
           keytool -list -keystore "$key" -storetype PKCS12 -storepass:env KEYSTORE_PASSWORD > /dev/null
