@@ -114,7 +114,9 @@ jobs:
           PREVIOUS: ${{ needs.check.outputs.previous }}
           PATCH: ${{ needs.check.outputs.patch }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
+          stage="reading the build"
+          trap 'echo "::error::Failed while $stage"' ERR
           if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
             echo "::error::Add the secrets KEYSTORE_BASE64 and KEYSTORE_PASSWORD (see README)"
             exit 1
@@ -126,18 +128,26 @@ jobs:
           tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
           badging="$("$tools/aapt2" dump badging claudetube-unsigned.apk | head -n 1 || true)"
           echo "$badging"
+          stage="checking the version of the APK"
           [[ "$badging" == *"name='app.claudetube' versionCode='$code' versionName='$name'"* ]]
           [ "$code" -gt "$PREVIOUS" ]
 
           key="$RUNNER_TEMP/key.p12"
           trap 'rm -f "$key"' EXIT
-          base64 -d <<< "$KEYSTORE_BASE64" > "$key"
+          stage="decoding the secret KEYSTORE_BASE64"
+          tr -d '[:space:]' <<< "$KEYSTORE_BASE64" | base64 -d > "$key"
+          stage="opening the key: KEYSTORE_BASE64 or KEYSTORE_PASSWORD is wrong"
+          KEYSTORE_PASSWORD="$(tr -d '[:space:]' <<< "$KEYSTORE_PASSWORD")"
+          keytool -list -keystore "$key" -storetype PKCS12 -storepass:env KEYSTORE_PASSWORD > /dev/null
+          stage="signing"
           "$tools/zipalign" -f -P 16 4 claudetube-unsigned.apk aligned.apk
           "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 \
             --ks-pass env:KEYSTORE_PASSWORD --out claudetube.apk aligned.apk
-          "$tools/apksigner" verify --print-certs claudetube.apk | tee certs.txt
+          stage="checking the certificate"
+          "$tools/apksigner" verify --print-certs claudetube.apk | grep digest | tee certs.txt
           grep -q "$CERTIFICATE" certs.txt
 
+          stage="publishing"
           tag="v$name"
           jq -n --argjson versionCode "$code" --arg versionName "$name" \
             --arg apk "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/claudetube.apk" \
