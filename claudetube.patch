@@ -520,6 +520,765 @@ index 807bad6e0..d5272630f 100644
 +        }
      }
  }
+diff --git a/app/src/main/java/org/schabi/newpipe/local/bookmark/BookmarkFragment.java b/app/src/main/java/org/schabi/newpipe/local/bookmark/BookmarkFragment.java
+index 1f3772dd5..65302c65c 100644
+--- a/app/src/main/java/org/schabi/newpipe/local/bookmark/BookmarkFragment.java
++++ b/app/src/main/java/org/schabi/newpipe/local/bookmark/BookmarkFragment.java
+@@ -10,6 +10,8 @@ import android.text.InputType;
+ import android.util.Log;
+ import android.util.Pair;
+ import android.view.LayoutInflater;
++import android.view.Menu;
++import android.view.MenuInflater;
+ import android.view.View;
+ import android.view.ViewGroup;
+ 
+@@ -38,6 +40,7 @@ import org.schabi.newpipe.local.BaseLocalListFragment;
+ import org.schabi.newpipe.local.holder.LocalBookmarkPlaylistItemHolder;
+ import org.schabi.newpipe.local.holder.RemoteBookmarkPlaylistItemHolder;
+ import org.schabi.newpipe.local.playlist.LocalPlaylistManager;
++import org.schabi.newpipe.local.playlist.PlaylistTransferMenu;
+ import org.schabi.newpipe.local.playlist.RemotePlaylistManager;
+ import org.schabi.newpipe.util.NavigationHelper;
+ import org.schabi.newpipe.util.OnClickGesture;
+@@ -74,6 +77,8 @@ public final class BookmarkFragment extends BaseLocalListFragment<List<PlaylistL
+ 
+     private List<Pair<Long, LocalItem.LocalItemType>> deletedItems;
+ 
++    private final PlaylistTransferMenu transferMenu = new PlaylistTransferMenu(this);
++
+     ///////////////////////////////////////////////////////////////////////////
+     // Fragment LifeCycle - Creation
+     ///////////////////////////////////////////////////////////////////////////
+@@ -115,6 +120,13 @@ public final class BookmarkFragment extends BaseLocalListFragment<List<PlaylistL
+         }
+     }
+ 
++    @Override
++    public void onCreateOptionsMenu(@NonNull final Menu menu,
++                                    @NonNull final MenuInflater inflater) {
++        super.onCreateOptionsMenu(menu, inflater);
++        transferMenu.addTo(menu);
++    }
++
+     ///////////////////////////////////////////////////////////////////////////
+     // Fragment LifeCycle - Views
+     ///////////////////////////////////////////////////////////////////////////
+@@ -208,6 +220,7 @@ public final class BookmarkFragment extends BaseLocalListFragment<List<PlaylistL
+     @Override
+     public void onDestroyView() {
+         super.onDestroyView();
++        transferMenu.onDestroyView();
+ 
+         if (disposables != null) {
+             disposables.clear();
+diff --git a/app/src/main/java/org/schabi/newpipe/local/playlist/PlaylistTransfer.kt b/app/src/main/java/org/schabi/newpipe/local/playlist/PlaylistTransfer.kt
+new file mode 100644
+index 000000000..845c7ed91
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/local/playlist/PlaylistTransfer.kt
+@@ -0,0 +1,230 @@
++package org.schabi.newpipe.local.playlist
++
++import android.content.Context
++import android.net.Uri
++import android.provider.OpenableColumns
++import java.io.IOException
++import java.io.InputStream
++import java.io.OutputStream
++import java.util.zip.ZipEntry
++import java.util.zip.ZipInputStream
++import java.util.zip.ZipOutputStream
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.Response
++import org.schabi.newpipe.NewPipeDatabase
++import org.schabi.newpipe.database.stream.model.StreamEntity
++import org.schabi.newpipe.extractor.Page
++import org.schabi.newpipe.extractor.ServiceList
++import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
++import org.schabi.newpipe.extractor.exceptions.ExtractionException
++import org.schabi.newpipe.extractor.playlist.PlaylistInfo
++import org.schabi.newpipe.extractor.stream.StreamInfoItem
++
++/**
++ * Moves local playlists between YouTube, other devices and this app. The files are those of
++ * Google Takeout: a CSV file for each playlist, with the ids of its videos in the first column.
++ */
++object PlaylistTransfer {
++    data class Found(val name: String, val ids: List<String>)
++
++    data class Result(val added: Int, val skipped: Int)
++
++    /** The last character only has 4 bits, other ones make YouTube reject the whole request. */
++    private val VIDEO_ID = Regex("[A-Za-z0-9_-]{10}[AEIMQUYcgkosw048]")
++    private val LIST_IN_URL = Regex("(?:youtube\\.com|youtu\\.be)/.*[?&]list=([A-Za-z0-9_-]+)")
++    private val LIST_IN_PAGE = Regex("[?&]list=(TL[A-Za-z0-9_-]+)")
++
++    /** Takeout calls the files "name-videos.csv", with the word in the language of the account. */
++    private val TAKEOUT_SUFFIX = Regex("[- ](videos|vídeos|vídeos de la lista)$", RegexOption.IGNORE_CASE)
++    private val NOT_IN_FILE_NAMES = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]")
++
++    /** Only the address of the playlist is needed, not the page of its first video. */
++    private val client by lazy { OkHttpClient.Builder().followRedirects(false).build() }
++
++    /** YouTube accepts up to 50 videos in a temporary playlist. */
++    private const val BATCH = 50
++    private const val MAX_VIDEOS = 5000
++
++    // region Files
++
++    fun read(context: Context, uris: List<Uri>): List<Found> = uris.flatMap { uri ->
++        val input = context.contentResolver.openInputStream(uri) ?: throw IOException("$uri")
++        input.buffered().use { read(it, displayName(context, uri)) }
++    }
++
++    private fun displayName(context: Context, uri: Uri) = context.contentResolver
++        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
++        ?.use { if (it.moveToFirst()) it.getString(0) else null }
++        ?: uri.lastPathSegment.orEmpty()
++
++    fun read(input: InputStream, fileName: String): List<Found> {
++        input.mark(2)
++        val isZip = input.read() == 'P'.code && input.read() == 'K'.code
++        input.reset()
++        if (!isZip) {
++            return listOfNotNull(parse(fileName, input.readBytes().decodeToString()))
++        }
++        val zip = ZipInputStream(input)
++        return generateSequence { zip.nextEntry }
++            .filter { it.name.endsWith(".csv", ignoreCase = true) }
++            .mapNotNull { parse(it.name, zip.readBytes().decodeToString()) }
++            .toList()
++    }
++
++    /** Works for any language and version of Takeout, as it only looks for ids of videos. */
++    fun parse(fileName: String, csv: String): Found? {
++        val ids = csv.lineSequence()
++            .map { it.substringBefore(',').trim().trim('"', '\uFEFF') }
++            .filter(VIDEO_ID::matches)
++            .distinct()
++            .toList()
++        val name = fileName.substringAfterLast('/')
++            .replace(Regex("\\.csv$", RegexOption.IGNORE_CASE), "")
++            .replace(TAKEOUT_SUFFIX, "")
++        return if (ids.isEmpty()) null else Found(name, ids)
++    }
++
++    /** Must be called in the background. */
++    fun export(context: Context, output: OutputStream) {
++        val manager = LocalPlaylistManager(NewPipeDatabase.getInstance(context))
++        val lists = manager.getPlaylists().blockingFirst().map { list ->
++            list.orderingName.orEmpty() to
++                manager.getPlaylistStreams(list.uid).blockingFirst().map { it.streamEntity }
++        }
++        write(output, lists)
++    }
++
++    fun write(output: OutputStream, lists: List<Pair<String, List<StreamEntity>>>) {
++        val names = HashSet<String>()
++        ZipOutputStream(output).use { zip ->
++            lists.forEach { (name, streams) ->
++                val clean = name.replace(NOT_IN_FILE_NAMES, "_").trim().ifEmpty { "_" }
++                val unique = generateSequence(1) { it + 1 }
++                    .map { if (it == 1) clean else "$clean ($it)" }
++                    .first { names.add(it.lowercase()) }
++                zip.putNextEntry(ZipEntry("$unique.csv"))
++                val rows = streams.filter { it.serviceId == ServiceList.YouTube.serviceId }
++                    .mapNotNull { stream ->
++                        val id = stream.url.substringAfter("v=", "").take(11)
++                        if (VIDEO_ID.matches(id)) "$id,${quote(stream.title)},${quote(stream.uploader)}" else null
++                    }
++                zip.write((listOf("Video ID,Title,Channel") + rows).joinToString("\n").encodeToByteArray())
++                zip.closeEntry()
++            }
++        }
++    }
++
++    private fun quote(text: String) = "\"${text.replace("\"", "\"\"").replace(Regex("\\s"), " ")}\""
++
++    // endregion
++    // region YouTube
++
++    fun listUrl(link: String) = LIST_IN_URL.find(link.trim())
++        ?.let { "https://www.youtube.com/playlist?list=${it.groupValues[1]}" }
++
++    /** Must be called in the background. */
++    fun importLink(context: Context, url: String): Result {
++        val info = PlaylistInfo.getInfo(ServiceList.YouTube, url)
++        val items = allItems(info, url)
++        return save(context, info.name, items.map(::StreamEntity), 0)
++    }
++
++    /** Must be called in the background. */
++    fun importFound(context: Context, found: Found, onProgress: (Int) -> Unit): Result {
++        val streams = LinkedHashMap<String, StreamEntity>()
++        var done = 0
++        found.ids.chunked(BATCH).forEach { batch ->
++            onProgress(done)
++            videos(batch).forEach { streams[it.url] = StreamEntity(it) }
++            done += batch.size
++        }
++        return save(context, found.name, streams.values.toList(), found.ids.size - streams.size)
++    }
++
++    /**
++     * The data of up to 50 videos in one go. Those that do not exist anymore are left out. Any
++     * other problem is an error, so that no video is lost in silence.
++     */
++    fun videos(ids: List<String>): List<StreamInfoItem> = collect(ids, ::loadTogether, ::isGone)
++
++    /**
++     * A missing video often spoils the request for all of them, so then they are asked by halves.
++     *
++     * @param load gives the videos that exist, or null if the request was spoiled
++     */
++    fun <T> collect(
++        ids: List<String>,
++        load: (List<String>) -> List<T>?,
++        isGone: (String) -> Boolean
++    ): List<T> {
++        load(ids)?.let { return it }
++        if (ids.size > 1) {
++            return ids.chunked((ids.size + 1) / 2).flatMap { collect(it, load, isGone) }
++        }
++        if (!isGone(ids.single())) {
++            throw ExtractionException("YouTube did not give the data of ${ids.single()}")
++        }
++        return emptyList()
++    }
++
++    /** Uses the temporary playlists of YouTube, made for links with several videos. */
++    private fun loadTogether(ids: List<String>): List<StreamInfoItem>? {
++        val target = request("https://www.youtube.com/watch_videos?video_ids=${ids.joinToString(",")}") {
++            it.header("Location")
++        }
++        val list = target?.let(LIST_IN_PAGE::find)?.groupValues?.get(1)
++            ?: throw ExtractionException("YouTube did not create the temporary playlist")
++        // the other kind of temporary playlists cannot be opened
++        if (!list.startsWith("TLGG")) {
++            return null
++        }
++        val url = "https://www.youtube.com/playlist?list=$list"
++        return try {
++            allItems(PlaylistInfo.getInfo(ServiceList.YouTube, url), url).ifEmpty { null }
++        } catch (_: ContentNotAvailableException) {
++            null
++        }
++    }
++
++    private fun isGone(id: String): Boolean {
++        val video = "https://www.youtube.com/watch?v=$id"
++        val status = request("https://www.youtube.com/oembed?format=json&url=$video") { it.code }
++        // 401 and 403 are private videos
++        return status in listOf(400, 401, 403, 404)
++    }
++
++    private fun <T> request(url: String, read: (Response) -> T): T = client
++        .newCall(Request.Builder().url(url).build()).execute().use(read)
++
++    private fun allItems(info: PlaylistInfo, url: String): List<StreamInfoItem> {
++        val items = info.relatedItems.toMutableList()
++        var next = info.nextPage
++        while (Page.isValid(next) && items.size < MAX_VIDEOS) {
++            val page = PlaylistInfo.getMoreItems(ServiceList.YouTube, url, next)
++            items.addAll(page.items)
++            next = page.nextPage
++        }
++        return items
++    }
++
++    /** Adds to the playlist with this name if there is one, so that importing twice is harmless. */
++    private fun save(context: Context, name: String, all: List<StreamEntity>, missing: Int): Result {
++        val streams = all.distinctBy { it.url }
++        val manager = LocalPlaylistManager(NewPipeDatabase.getInstance(context))
++        val existing = manager.getPlaylists().blockingFirst().find { it.orderingName == name }
++        if (existing == null) {
++            manager.createPlaylist(name, streams).blockingGet()
++            return Result(streams.size, missing)
++        }
++        val known = manager.getPlaylistStreams(existing.uid).blockingFirst()
++            .mapTo(HashSet()) { it.streamEntity.url }
++        val new = streams.filter { it.url !in known }
++        if (new.isNotEmpty()) {
++            manager.appendToPlaylist(existing.uid, new).blockingGet()
++        }
++        return Result(new.size, missing + streams.size - new.size)
++    }
++
++    // endregion
++}
+diff --git a/app/src/main/java/org/schabi/newpipe/local/playlist/PlaylistTransferMenu.kt b/app/src/main/java/org/schabi/newpipe/local/playlist/PlaylistTransferMenu.kt
+new file mode 100644
+index 000000000..8c45e9a81
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/local/playlist/PlaylistTransferMenu.kt
+@@ -0,0 +1,152 @@
++package org.schabi.newpipe.local.playlist
++
++import android.content.Context
++import android.net.Uri
++import android.view.Menu
++import android.widget.Toast
++import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
++import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments
++import androidx.appcompat.app.AlertDialog
++import androidx.fragment.app.Fragment
++import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers
++import io.reactivex.rxjava3.core.Single
++import io.reactivex.rxjava3.schedulers.Schedulers
++import org.schabi.newpipe.R
++import org.schabi.newpipe.databinding.DialogEditTextBinding
++
++/** The options to import and export playlists. Must be created together with the fragment. */
++class PlaylistTransferMenu(private val fragment: Fragment) {
++    private val openFiles = fragment.registerForActivityResult(OpenMultipleDocuments()) {
++        if (it.isNotEmpty()) readFiles(it)
++    }
++
++    private val createFile = fragment.registerForActivityResult(CreateDocument("application/zip")) {
++        if (it != null) export(it)
++    }
++
++    private var dialog: AlertDialog? = null
++
++    fun addTo(menu: Menu) {
++        val import = menu.addSubMenu(R.string.playlists_import)
++        import.add(R.string.playlists_import_file).setOnMenuItemClickListener {
++            openFiles.launch(arrayOf("*/*"))
++            true
++        }
++        import.add(R.string.playlists_import_link).setOnMenuItemClickListener {
++            askLink()
++            true
++        }
++        menu.add(R.string.playlists_export).setOnMenuItemClickListener {
++            createFile.launch("claudetube-listas.zip")
++            true
++        }
++    }
++
++    /** The work goes on, but its progress cannot be shown anymore. */
++    fun onDestroyView() {
++        dialog?.dismiss()
++        dialog = null
++    }
++
++    private fun askLink() {
++        val context = fragment.requireContext()
++        val input = DialogEditTextBinding.inflate(fragment.layoutInflater)
++        input.dialogEditText.setHint(R.string.playlists_link_hint)
++        AlertDialog.Builder(context)
++            .setTitle(R.string.playlists_import_link)
++            .setMessage(R.string.playlists_link_help)
++            .setView(input.root)
++            .setPositiveButton(R.string.import_title) { _, _ ->
++                val url = PlaylistTransfer.listUrl(input.dialogEditText.text.toString())
++                if (url == null) {
++                    toast(context, context.getString(R.string.playlists_invalid_link))
++                } else {
++                    val app = context.applicationContext
++                    showProgress()
++                    run(app, { PlaylistTransfer.importLink(app, url) }) { showResult(app, it) }
++                }
++            }
++            .setNegativeButton(R.string.cancel, null)
++            .show()
++    }
++
++    private fun readFiles(uris: List<Uri>) {
++        val app = fragment.requireContext().applicationContext
++        run(app, { PlaylistTransfer.read(app, uris) }) { found ->
++            if (found.isEmpty()) {
++                toast(app, app.getString(R.string.playlists_none_found))
++            } else if (fragment.isAdded) {
++                choose(found)
++            }
++        }
++    }
++
++    private fun choose(found: List<PlaylistTransfer.Found>) {
++        val context = fragment.requireContext()
++        val names = found.map { "${it.name} (${it.ids.size})" }.toTypedArray()
++        val chosen = BooleanArray(found.size) { true }
++        AlertDialog.Builder(context)
++            .setTitle(R.string.playlists_choose)
++            .setMultiChoiceItems(names, chosen) { _, index, checked -> chosen[index] = checked }
++            .setPositiveButton(R.string.import_title) { _, _ ->
++                importFound(found.filterIndexed { index, _ -> chosen[index] })
++            }
++            .setNegativeButton(R.string.cancel, null)
++            .show()
++    }
++
++    private fun importFound(lists: List<PlaylistTransfer.Found>) {
++        if (lists.isEmpty()) {
++            return
++        }
++        val app = fragment.requireContext().applicationContext
++        showProgress()
++        run(app, {
++            lists.map { list ->
++                PlaylistTransfer.importFound(app, list) { done ->
++                    val text = app
++                        .getString(R.string.playlists_importing, list.name, done, list.ids.size)
++                    AndroidSchedulers.mainThread().scheduleDirect { dialog?.setMessage(text) }
++                }
++            }.reduce { a, b ->
++                PlaylistTransfer.Result(a.added + b.added, a.skipped + b.skipped)
++            }
++        }) { showResult(app, it) }
++    }
++
++    private fun export(uri: Uri) {
++        val app = fragment.requireContext().applicationContext
++        run(app, {
++            app.contentResolver.openOutputStream(uri, "wt")!!.use {
++                PlaylistTransfer.export(app, it)
++            }
++        }) { toast(app, app.getString(R.string.playlists_exported)) }
++    }
++
++    private fun showProgress() {
++        dialog?.dismiss()
++        dialog = AlertDialog.Builder(fragment.requireContext())
++            .setMessage(R.string.music_loading)
++            .setCancelable(false)
++            .show()
++    }
++
++    private fun showResult(context: Context, result: PlaylistTransfer.Result) = toast(
++        context,
++        context.getString(R.string.playlists_import_done, result.added, result.skipped)
++    )
++
++    /** Not tied to the fragment, so that closing it does not leave a playlist half imported. */
++    private fun <T : Any> run(context: Context, work: () -> T, onResult: (T) -> Unit) {
++        Single.fromCallable(work)
++            .subscribeOn(Schedulers.io())
++            .observeOn(AndroidSchedulers.mainThread())
++            .doFinally { onDestroyView() }
++            .subscribe(onResult) { error ->
++                val reason = error.localizedMessage ?: error.toString()
++                toast(context, context.getString(R.string.music_error, reason))
++            }
++    }
++
++    private fun toast(context: Context, text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
++}
+diff --git a/app/src/main/java/org/schabi/newpipe/music/Lyrics.kt b/app/src/main/java/org/schabi/newpipe/music/Lyrics.kt
+new file mode 100644
+index 000000000..cae1bd29b
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/music/Lyrics.kt
+@@ -0,0 +1,121 @@
++package org.schabi.newpipe.music
++
++import android.content.Context
++import java.io.File
++import java.io.IOException
++import java.net.URLEncoder
++import kotlin.math.abs
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.Json
++import org.schabi.newpipe.DownloaderImpl
++
++data class LyricsLine(val time: Long, val text: String)
++
++/** @param synced whether the lines have the time at which they are sung */
++data class Lyrics(val lines: List<LyricsLine>, val synced: Boolean) {
++
++    /** The line sung at [position], or -1 before the first one. */
++    fun lineAt(position: Long) = if (synced) lines.indexOfLast { it.time <= position } else -1
++
++    companion object {
++        private val TIME = Regex("\\[(\\d+):(\\d+(?:\\.\\d+)?)]")
++
++        fun plain(text: String) = Lyrics(text.trim().lines().map { LyricsLine(0, it.trim()) }, false)
++
++        /** Parses the LRC format, where a repeated line may have several times. */
++        fun synced(text: String) = Lyrics(
++            text.lines().flatMap { line ->
++                val words = line.replace(TIME, "").trim()
++                TIME.findAll(line).map { match ->
++                    val (minutes, seconds) = match.destructured
++                    LyricsLine(
++                        minutes.toLong() * 60_000 + (seconds.toDouble() * 1000).toLong(),
++                        words
++                    )
++                }
++            }.sortedBy { it.time },
++            true
++        )
++    }
++}
++
++/** Finds lyrics in LRCLIB, a free and open database. It gets the title and artist of the song. */
++object LyricsProvider {
++    private const val API = "https://lrclib.net/api"
++    private const val MAX_DIFFERENCE = 4.0
++    private val json = Json { ignoreUnknownKeys = true }
++
++    private val VIDEO_EXTRAS = Regex(
++        "[(\\[][^)\\]]*(official|oficial|video|vídeo|audio|lyric|letra|remaster|hd|4k|feat|ft\\.)" +
++            "[^)\\]]*[)\\]]",
++        RegexOption.IGNORE_CASE
++    )
++
++    private val EDITION =
++        Regex(" - [^-]*(remaster|version|versión|live|directo)[^-]*$", RegexOption.IGNORE_CASE)
++
++    @Serializable
++    data class Entry(
++        val duration: Double? = null,
++        val instrumental: Boolean = false,
++        val plainLyrics: String? = null,
++        val syncedLyrics: String? = null
++    ) {
++        fun toLyrics(): Lyrics? = syncedLyrics?.let(Lyrics::synced)?.takeIf { it.lines.isNotEmpty() }
++            ?: plainLyrics?.takeIf(String::isNotBlank)?.let(Lyrics::plain)
++    }
++
++    /** Must be called in the background. Gives null if nobody has written the lyrics. */
++    fun find(context: Context, song: Song): Lyrics? {
++        val cached = File(context.cacheDir, "lyrics/${song.id}.json")
++        if (cached.exists()) {
++            runCatching { json.decodeFromString<Entry>(cached.readText()) }
++                .getOrNull()?.let { return it.toLyrics() }
++        }
++        val entry = request(song) ?: return null
++        cached.parentFile?.mkdirs()
++        cached.writeText(json.encodeToString(entry))
++        return entry.toLyrics()
++    }
++
++    private fun request(song: Song): Entry? {
++        val artist = Recommender.mainArtist(song)
++        val title = cleanTitle(song)
++        val exact = search("track_name" to title, "artist_name" to artist)
++        // videos have other titles and channels, so the search has to be less strict
++        return best(exact, song.duration) ?: best(search("q" to "$artist $title"), song.duration)
++    }
++
++    fun cleanTitle(song: Song): String {
++        val clean = song.title.replace(VIDEO_EXTRAS, "").replace(EDITION, "").trim()
++        // titles of videos usually are "artist - song"
++        val parts = clean.split(" - ", " – ", limit = 2)
++        val artist = Recommender.mainArtist(song)
++        val isArtist = parts.size == 2 &&
++            (artist.contains(parts[0].trim(), true) || parts[0].contains(artist, true))
++        return (if (isArtist) parts[1] else clean).trim().ifEmpty { song.title }
++    }
++
++    /** Another recording would have other times, and maybe other words. */
++    fun best(entries: List<Entry>, duration: Long): Entry? {
++        fun difference(entry: Entry) = abs((entry.duration ?: 0.0) - duration)
++        val usable = entries.filter { it.toLyrics() != null }
++        return usable.filter { it.syncedLyrics != null && difference(it) <= MAX_DIFFERENCE }
++            .minByOrNull(::difference)
++            ?: usable.filter { it.plainLyrics != null }
++                .minByOrNull(::difference)
++                ?.copy(syncedLyrics = null)
++    }
++
++    private fun search(vararg parameters: Pair<String, String>): List<Entry> {
++        val query = parameters.joinToString("&") { (name, value) ->
++            "$name=${URLEncoder.encode(value, "UTF-8")}"
++        }
++        val response = DownloaderImpl.getInstance()
++            .get("$API/search?$query", mapOf("User-Agent" to listOf("Claudetube")))
++        if (response.responseCode() != 200) {
++            throw IOException("HTTP ${response.responseCode()}")
++        }
++        return json.decodeFromString<List<Entry>>(response.responseBody())
++    }
++}
+diff --git a/app/src/main/java/org/schabi/newpipe/music/LyricsPanel.kt b/app/src/main/java/org/schabi/newpipe/music/LyricsPanel.kt
+new file mode 100644
+index 000000000..a1e55f504
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/music/LyricsPanel.kt
+@@ -0,0 +1,180 @@
++package org.schabi.newpipe.music
++
++import android.graphics.Typeface
++import android.os.SystemClock
++import android.view.ViewGroup
++import android.widget.TextView
++import androidx.core.content.ContextCompat
++import androidx.recyclerview.widget.LinearLayoutManager
++import androidx.recyclerview.widget.LinearSmoothScroller
++import androidx.recyclerview.widget.RecyclerView
++import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers
++import io.reactivex.rxjava3.core.Maybe
++import io.reactivex.rxjava3.disposables.Disposable
++import io.reactivex.rxjava3.schedulers.Schedulers
++import org.schabi.newpipe.R
++import org.schabi.newpipe.util.DeviceUtils
++
++/**
++ * Shows the lyrics of the current song and follows them while it plays.
++ *
++ * @param position where the player is, or null if there is no player
++ * @param seekTo called when a line is tapped
++ */
++class LyricsPanel(
++    private val list: RecyclerView,
++    private val position: () -> Long?,
++    private val seekTo: (Long) -> Unit
++) {
++    private val context = list.context
++    private var song: Song? = null
++    private var lyrics: Lyrics? = null
++    private var message = ""
++    private var current = -1
++    private var request: Disposable? = null
++    private var running = false
++
++    /** The user is reading another part: do not take them back right away. */
++    private var touchedAt = 0L
++
++    private val follow = object : Runnable {
++        override fun run() {
++            if (running) {
++                update()
++                list.postDelayed(this, INTERVAL)
++            }
++        }
++    }
++
++    init {
++        list.adapter = LinesAdapter()
++        list.itemAnimator = null
++        list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
++            override fun onScrollStateChanged(view: RecyclerView, state: Int) {
++                if (state == RecyclerView.SCROLL_STATE_DRAGGING) {
++                    touchedAt = SystemClock.elapsedRealtime()
++                }
++            }
++        })
++    }
++
++    /** Lyrics are only requested while the panel is visible. */
++    fun start(playing: Song?) {
++        if (playing != null && (playing.id != song?.id || (lyrics == null && request == null))) {
++            load(playing)
++        }
++        if (!running) {
++            running = true
++            list.post(follow)
++        }
++    }
++
++    fun stop() {
++        running = false
++        list.removeCallbacks(follow)
++    }
++
++    fun release() {
++        stop()
++        request?.dispose()
++        request = null
++    }
++
++    private fun load(playing: Song) {
++        song = playing
++        show(null, context.getString(R.string.music_loading))
++        request?.dispose()
++        val app = context.applicationContext
++        request = Maybe.fromCallable<Lyrics> { LyricsProvider.find(app, playing) }
++            .subscribeOn(Schedulers.io())
++            .observeOn(AndroidSchedulers.mainThread())
++            .subscribe({ show(it, "") }, { error ->
++                val reason = error.localizedMessage ?: error.toString()
++                show(null, context.getString(R.string.music_error, reason))
++                // so that opening the panel again retries it
++                request = null
++            }) { show(null, context.getString(R.string.music_no_lyrics)) }
++    }
++
++    private fun show(new: Lyrics?, text: String) {
++        lyrics = new
++        message = text
++        current = -1
++        touchedAt = 0
++        list.adapter?.notifyDataSetChanged()
++        list.scrollToPosition(0)
++    }
++
++    private fun update() {
++        val line = lyrics?.lineAt((position() ?: return) + LEAD) ?: return
++        if (line == current) {
++            return
++        }
++        val previous = current
++        current = line
++        if (previous >= 0) list.adapter?.notifyItemChanged(previous)
++        if (line >= 0) list.adapter?.notifyItemChanged(line)
++        if (SystemClock.elapsedRealtime() - touchedAt > READING_TIME || touchedAt == 0L) {
++            center(line.coerceAtLeast(0))
++        }
++    }
++
++    private fun center(line: Int) {
++        val scroller = object : LinearSmoothScroller(context) {
++            override fun calculateDtToFit(
++                viewStart: Int,
++                viewEnd: Int,
++                boxStart: Int,
++                boxEnd: Int,
++                snapPreference: Int
++            ) = (boxStart + boxEnd) / 2 - (viewStart + viewEnd) / 2
++        }
++        scroller.targetPosition = line
++        (list.layoutManager as? LinearLayoutManager)?.startSmoothScroll(scroller)
++    }
++
++    private inner class LinesAdapter : RecyclerView.Adapter<LineHolder>() {
++        override fun getItemCount() = lyrics?.lines?.size ?: 1
++
++        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): LineHolder {
++            val view = TextView(parent.context)
++            view.layoutParams = RecyclerView.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT,
++                ViewGroup.LayoutParams.WRAP_CONTENT
++            )
++            val padding = DeviceUtils.dpToPx(8, parent.context)
++            view.setPadding(0, padding, 0, padding)
++            view.textSize = 21f
++            view.setTypeface(null, Typeface.BOLD)
++            view.setTextColor(ContextCompat.getColorStateList(parent.context, R.color.nav_item))
++            return LineHolder(view)
++        }
++
++        override fun onBindViewHolder(holder: LineHolder, position: Int) {
++            val shown = lyrics
++            val line = shown?.lines?.get(position)
++            holder.text.text = when {
++                line == null -> message
++                shown.synced -> line.text.ifEmpty { "♪" }
++                else -> line.text
++            }
++            holder.text.isSelected = shown?.synced == false || (line != null && position == current)
++            holder.text.setOnClickListener {
++                if (line != null && shown.synced) {
++                    touchedAt = 0
++                    seekTo(line.time)
++                }
++            }
++        }
++    }
++
++    private class LineHolder(val text: TextView) : RecyclerView.ViewHolder(text)
++
++    companion object {
++        private const val INTERVAL = 200L
++
++        /** A line should be lit just before it is sung. */
++        private const val LEAD = 150L
++        private const val READING_TIME = 4000L
++    }
++}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/ModuleSwitch.kt b/app/src/main/java/org/schabi/newpipe/music/ModuleSwitch.kt
 new file mode 100644
 index 000000000..f478a518e
@@ -558,10 +1317,10 @@ index 000000000..f478a518e
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/MusicActions.kt b/app/src/main/java/org/schabi/newpipe/music/MusicActions.kt
 new file mode 100644
-index 000000000..fc7355e26
+index 000000000..1ca734384
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/music/MusicActions.kt
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,169 @@
 +package org.schabi.newpipe.music
 +
 +import android.content.Context
@@ -573,7 +1332,9 @@ index 000000000..fc7355e26
 +import androidx.appcompat.app.AppCompatActivity
 +import androidx.appcompat.widget.PopupMenu
 +import androidx.core.content.ContextCompat
++import androidx.lifecycle.Lifecycle
 +import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers
++import io.reactivex.rxjava3.core.Single
 +import io.reactivex.rxjava3.disposables.Disposable
 +import io.reactivex.rxjava3.schedulers.Schedulers
 +import org.schabi.newpipe.R
@@ -592,15 +1353,27 @@ index 000000000..fc7355e26
 +/** What can be done with songs, shared by all the screens of the module. */
 +object MusicActions {
 +
-+    fun play(context: Context, songs: List<Song>, index: Int = 0) {
++    /** @param suggestedFor id of the playlist these songs could be added to while they play */
++    fun play(
++        context: Context,
++        songs: List<Song>,
++        index: Int = 0,
++        suggestedFor: String? = null
++    ) {
 +        if (songs.isEmpty()) {
 +            return
 +        }
-+        send(context, songs, index, PlayerIntentType.AllOthers)
++        send(context, songs, index, PlayerIntentType.AllOthers, suggestedFor)
 +    }
 +
-+    private fun send(context: Context, songs: List<Song>, index: Int, type: PlayerIntentType) {
-+        val queue = MusicPlayQueue(songs.map(Song::toStreamInfoItem), index)
++    private fun send(
++        context: Context,
++        songs: List<Song>,
++        index: Int,
++        type: PlayerIntentType,
++        suggestedFor: String? = null
++    ) {
++        val queue = MusicPlayQueue(songs.map(Song::toStreamInfoItem), index, suggestedFor)
 +        val intent = NavigationHelper
 +            .getPlayerIntent(context, PlayerService::class.java, queue, type)
 +            .putExtra(Player.PLAYER_TYPE, PlayerType.AUDIO)
@@ -637,6 +1410,7 @@ index 000000000..fc7355e26
 +                }
 +            }
 +        }
++        item(R.string.music_radio) { playRadio(activity, song) }
 +        item(R.string.download) { download(activity, song) }
 +        item(R.string.share) {
 +            ShareUtils.shareText(activity, song.title, song.url)
@@ -658,7 +1432,7 @@ index 000000000..fc7355e26
 +                } else {
 +                    MusicLibrary.update { data ->
 +                        data.withPlaylist(playlists[which - 1].id) { list ->
-+                            list.copy(songs = (list.songs + songs).distinctBy(Song::id))
++                            list.plus(songs)
 +                        }
 +                    }
 +                    Toast.makeText(context, R.string.playlist_add_stream_success, Toast.LENGTH_SHORT)
@@ -689,6 +1463,17 @@ index 000000000..fc7355e26
 +            .show()
 +    }
 +
++    private fun playRadio(activity: MusicActivity, song: Song): Disposable = Single
++        .fromCallable { YouTubeMusic.radio(song.id) }
++        .subscribeOn(Schedulers.io())
++        .observeOn(AndroidSchedulers.mainThread())
++        .subscribe({ songs ->
++            // it is not allowed to start the player from the background
++            if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
++                play(activity, listOf(song) + songs)
++            }
++        }) { showError(activity, it) }
++
 +    private fun download(activity: AppCompatActivity, song: Song): Disposable = ExtractorHelper
 +        .getStreamInfo(ServiceList.YouTube.serviceId, song.url, false)
 +        .subscribeOn(Schedulers.io())
@@ -707,10 +1492,10 @@ index 000000000..fc7355e26
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/MusicActivity.kt b/app/src/main/java/org/schabi/newpipe/music/MusicActivity.kt
 new file mode 100644
-index 000000000..579f879f5
+index 000000000..11fbc4673
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/music/MusicActivity.kt
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,353 @@
 +package org.schabi.newpipe.music
 +
 +import android.content.Context
@@ -718,12 +1503,15 @@ index 000000000..579f879f5
 +import android.os.Bundle
 +import android.widget.ImageButton
 +import android.widget.SeekBar
++import android.widget.Toast
 +import androidx.activity.OnBackPressedCallback
 +import androidx.appcompat.app.AppCompatActivity
 +import androidx.core.content.ContextCompat
++import androidx.core.view.isInvisible
 +import androidx.core.view.isVisible
 +import androidx.fragment.app.Fragment
 +import androidx.fragment.app.FragmentManager
++import androidx.lifecycle.Lifecycle
 +import com.google.android.exoplayer2.Player.REPEAT_MODE_ALL
 +import com.google.android.exoplayer2.Player.REPEAT_MODE_ONE
 +import com.google.android.exoplayer2.ui.R as ExoR
@@ -733,6 +1521,7 @@ index 000000000..579f879f5
 +import org.schabi.newpipe.extractor.ServiceList
 +import org.schabi.newpipe.player.MusicPlayerConnection
 +import org.schabi.newpipe.player.Player
++import org.schabi.newpipe.player.playqueue.MusicPlayQueue
 +import org.schabi.newpipe.util.Localization
 +import org.schabi.newpipe.util.NavigationHelper
 +import org.schabi.newpipe.util.ThemeHelper
@@ -745,6 +1534,10 @@ index 000000000..579f879f5
 +
 +    private var song: Song? = null
 +    private var seeking = false
++    private lateinit var lyrics: LyricsPanel
++
++    /** The playlist that the current song was suggested for. */
++    private var suggestedFor: MusicPlaylist? = null
 +
 +    private val closePlayer = object : OnBackPressedCallback(false) {
 +        override fun handleOnBackPressed() = showPlayer(false)
@@ -761,11 +1554,17 @@ index 000000000..579f879f5
 +        ModuleSwitch.setup(binding.moduleSwitch, this)
 +        setupTabs(savedInstanceState?.getInt(TAB) ?: 0, savedInstanceState == null)
 +        setupPlayer()
-+        MusicLibrary.data.observe(this) { showLike() }
++        MusicLibrary.data.observe(this) {
++            showLike()
++            showSuggested()
++        }
 +        // added last, so that it is asked before the fragments
 +        onBackPressedDispatcher.addCallback(this, closePlayer)
 +        if (savedInstanceState?.getBoolean(PLAYER_OPEN) ?: wantsPlayer(intent)) {
 +            showPlayer(true)
++        }
++        if (savedInstanceState?.getBoolean(LYRICS_OPEN) == true) {
++            showLyrics(true)
 +        }
 +    }
 +
@@ -782,16 +1581,24 @@ index 000000000..579f879f5
 +        super.onSaveInstanceState(outState)
 +        outState.putInt(TAB, binding.musicTabs.selectedTabPosition)
 +        outState.putBoolean(PLAYER_OPEN, binding.nowPlaying.root.isVisible)
++        outState.putBoolean(LYRICS_OPEN, binding.nowPlaying.playerLyrics.isVisible)
 +    }
 +
 +    override fun onStart() {
 +        super.onStart()
 +        connection.start()
++        followLyrics()
 +    }
 +
 +    override fun onStop() {
 +        super.onStop()
 +        connection.stop()
++        lyrics.stop()
++    }
++
++    override fun onDestroy() {
++        super.onDestroy()
++        lyrics.release()
 +    }
 +
 +    // region Pages
@@ -866,6 +1673,14 @@ index 000000000..579f879f5
 +        full.playerLike.setOnClickListener {
 +            song?.let { current -> MusicLibrary.update { it.toggleLike(current) } }
 +        }
++        lyrics = LyricsPanel(
++            full.playerLyrics,
++            position = { connection.player?.exoPlayer?.currentPosition },
++            seekTo = { connection.player?.seekTo(it) }
++        )
++        full.playerShowLyrics.setOnClickListener { showLyrics(!full.playerLyrics.isVisible) }
++        full.playerAdd.setOnClickListener { addToSuggested() }
++        binding.miniAdd.setOnClickListener { addToSuggested() }
 +        full.playerMenu.setOnClickListener { anchor ->
 +            song?.let { MusicActions.showMenu(this, anchor, it) }
 +        }
@@ -888,6 +1703,49 @@ index 000000000..579f879f5
 +    private fun showPlayer(open: Boolean) {
 +        binding.nowPlaying.root.isVisible = open
 +        closePlayer.isEnabled = open
++        followLyrics()
++    }
++
++    private fun showLyrics(show: Boolean) {
++        val full = binding.nowPlaying
++        full.playerLyrics.isVisible = show
++        full.playerCover.isInvisible = show
++        full.playerShowLyrics.isSelected = show
++        followLyrics()
++    }
++
++    private fun followLyrics() {
++        val full = binding.nowPlaying
++        val visible = full.root.isVisible && full.playerLyrics.isVisible &&
++            lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)
++        if (visible) lyrics.start(song) else lyrics.stop()
++    }
++
++    private fun showSuggested() {
++        val current = song
++        val id = (connection.player?.playQueue as? MusicPlayQueue)?.suggestedFor
++        val list = id?.let { MusicLibrary.get().playlists.find { list -> list.id == it } }
++        suggestedFor = list
++        val add = binding.nowPlaying.playerAdd
++        add.isVisible = list != null && current != null
++        binding.miniAdd.isVisible = false
++        if (list != null && current != null) {
++            val added = list.songs.any { it.id == current.id }
++            add.isEnabled = !added
++            add.text = getString(
++                if (added) R.string.music_added_to else R.string.music_add_to,
++                list.name
++            )
++            binding.miniAdd.isVisible = !added
++        }
++    }
++
++    private fun addToSuggested() {
++        val list = suggestedFor ?: return
++        val current = song ?: return
++        MusicLibrary.update { data -> data.withPlaylist(list.id) { it.plus(listOf(current)) } }
++        Toast.makeText(this, getString(R.string.music_added_to, list.name), Toast.LENGTH_SHORT)
++            .show()
 +    }
 +
 +    override fun onPlayerChanged(player: Player?) {
@@ -916,7 +1774,9 @@ index 000000000..579f879f5
 +            full.playerCover.loadCover(playing.thumbnail, LARGE_COVER)
 +            onProgress(0, (playing.duration * 1000).toInt())
 +            showLike()
++            followLyrics()
 +        }
++        showSuggested()
 +
 +        val paused = connection.state == Player.STATE_PAUSED ||
 +            connection.state == Player.STATE_COMPLETED
@@ -972,6 +1832,7 @@ index 000000000..579f879f5
 +    companion object {
 +        private const val TAB = "tab"
 +        private const val PLAYER_OPEN = "player_open"
++        private const val LYRICS_OPEN = "lyrics_open"
 +        private const val SMALL_COVER = 226
 +        private const val LARGE_COVER = 720
 +        private const val INACTIVE = 0.4f
@@ -990,10 +1851,10 @@ index 000000000..579f879f5
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/MusicLibrary.kt b/app/src/main/java/org/schabi/newpipe/music/MusicLibrary.kt
 new file mode 100644
-index 000000000..fbbcf1458
+index 000000000..38e5c0862
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/music/MusicLibrary.kt
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,256 @@
 +package org.schabi.newpipe.music
 +
 +import android.util.AtomicFile
@@ -1068,7 +1929,17 @@ index 000000000..fbbcf1458
 +}
 +
 +@Serializable
-+data class MusicPlaylist(val id: String, val name: String, val songs: List<Song> = emptyList())
++data class MusicPlaylist(
++    val id: String,
++    val name: String,
++    val songs: List<Song> = emptyList(),
++    /** A picture chosen by the user, as a data URI, so that it is part of the exported file. */
++    val cover: String? = null
++) {
++    val shownCover get() = cover ?: songs.firstOrNull()?.thumbnail
++
++    fun plus(added: List<Song>) = copy(songs = (songs + added).distinctBy(Song::id))
++}
 +
 +@Serializable
 +data class PlayedSong(val song: Song, val count: Int, val lastPlayed: Long)
@@ -1106,7 +1977,7 @@ index 000000000..fbbcf1458
 +        val known = playlists.associateBy { it.id }
 +        val updated = playlists.map { mine ->
 +            other.playlists.find { it.id == mine.id }
-+                ?.let { mine.copy(songs = (mine.songs + it.songs).distinctBy(Song::id)) } ?: mine
++                ?.let { mine.plus(it.songs).copy(cover = mine.cover ?: it.cover) } ?: mine
 +        }
 +        return copy(
 +            liked = (liked + other.liked).distinctBy(Song::id),
@@ -1125,7 +1996,12 @@ index 000000000..fbbcf1458
 +    fun sanitized() = copy(
 +        liked = liked.filter { Song.isValidId(it.id) }.distinctBy(Song::id),
 +        playlists = playlists.distinctBy { it.id }
-+            .map { list -> list.copy(songs = list.songs.filter { Song.isValidId(it.id) }) },
++            .map { list ->
++                list.copy(
++                    songs = list.songs.filter { Song.isValidId(it.id) },
++                    cover = list.cover?.takeIf { it.startsWith(PlaylistCover.PREFIX) }
++                )
++            },
 +        history = history.filter { Song.isValidId(it.song.id) }.distinctBy { it.song.id }
 +    )
 +
@@ -1237,10 +2113,10 @@ index 000000000..fbbcf1458
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/MusicPages.kt b/app/src/main/java/org/schabi/newpipe/music/MusicPages.kt
 new file mode 100644
-index 000000000..d64f5a33b
+index 000000000..4deef2437
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/music/MusicPages.kt
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,705 @@
 +package org.schabi.newpipe.music
 +
 +import android.os.Bundle
@@ -1250,8 +2126,10 @@ index 000000000..d64f5a33b
 +import android.view.inputmethod.EditorInfo
 +import android.view.inputmethod.InputMethodManager
 +import android.widget.Toast
++import androidx.activity.result.PickVisualMediaRequest
 +import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 +import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
++import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 +import androidx.appcompat.app.AlertDialog
 +import androidx.appcompat.widget.PopupMenu
 +import androidx.core.content.getSystemService
@@ -1333,6 +2211,7 @@ index 000000000..d64f5a33b
 +}
 +
 +class MusicHomePage : MusicPage() {
++    private var recommended: List<MusicRow> = emptyList()
 +    private var trending: List<MusicRow> = listOf(MusicRow.Loading())
 +    private var trendingLoaded = false
 +
@@ -1342,6 +2221,47 @@ index 000000000..d64f5a33b
 +        if (!trendingLoaded) {
 +            loadTrending()
 +        }
++        loadRecommended(refresh = false)
++    }
++
++    private fun loadRecommended(refresh: Boolean) {
++        val known = lastRecommended
++        if (!refresh && known != null) {
++            showRecommended(known)
++            return
++        }
++        val data = MusicLibrary.get()
++        if (data.liked.isEmpty() && data.history.isEmpty() && data.playlists.all { it.songs.isEmpty() }) {
++            return
++        }
++        recommended = listOf(MusicRow.Loading())
++        show()
++        load(
++            Single.fromCallable { Recommender.forUser(data) },
++            onError = {
++                recommended = listOf(errorRow(it) { loadRecommended(refresh = true) })
++                show()
++            }
++        ) { songs ->
++            lastRecommended = songs
++            showRecommended(songs)
++        }
++    }
++
++    private fun showRecommended(songs: List<Song>) {
++        recommended = if (songs.isEmpty()) {
++            emptyList()
++        } else {
++            val buttons = MusicRow.Buttons(
++                listOf(
++                    R.string.music_play to { MusicActions.play(music, songs) },
++                    R.string.music_more_suggestions to { loadRecommended(refresh = true) }
++                )
++            )
++            // the player continues with the ones that are not shown
++            listOf(buttons) + songRows(songs).take(RECOMMENDED_SIZE)
++        }
++        show()
 +    }
 +
 +    private fun loadTrending() {
@@ -1372,6 +2292,7 @@ index 000000000..d64f5a33b
 +            .take(SECTION_SIZE)
 +            .map { it.song }
 +        adapter.rows = buildList {
++            section(R.string.music_recommended, recommended)
 +            section(R.string.music_listen_again, songRows(recent))
 +            section(R.string.music_most_played, songRows(top))
 +            section(R.string.trending_music, trending)
@@ -1388,6 +2309,10 @@ index 000000000..d64f5a33b
 +    companion object {
 +        private const val TRENDING = "trending_music"
 +        private const val SECTION_SIZE = 6
++        private const val RECOMMENDED_SIZE = 10
++
++        /** Kept while the app is running, so that the list does not change on every visit. */
++        private var lastRecommended: List<Song>? = null
 +    }
 +}
 +
@@ -1635,7 +2560,7 @@ index 000000000..d64f5a33b
 +            MusicRow.Collection(
 +                list.name,
 +                songCount(list.songs.size),
-+                cover = list.songs.firstOrNull()?.thumbnail
++                cover = list.shownCover
 +            ) { music.open(MusicCollectionPage.local(list.id)) }
 +        }
 +    }
@@ -1659,10 +2584,29 @@ index 000000000..d64f5a33b
 +
 +    private var remoteSongs: List<Song>? = null
 +
++    /** Songs that would fit in the playlist, null while they are loading. */
++    private var suggestions: List<Song>? = null
++    private var suggestionsError: Throwable? = null
++    private var loadingSuggestions = false
++
++    private val chooseCover = registerForActivityResult(PickVisualMedia()) { uri ->
++        val id = (source() as? Source.Local)?.id
++        if (uri != null && id != null) {
++            val context = requireContext().applicationContext
++            // not tied to the page, which is not visible yet
++            Single.fromCallable { PlaylistCover.encode(context, uri) }
++                .subscribeOn(Schedulers.io())
++                .observeOn(AndroidSchedulers.mainThread())
++                .subscribe({ setCover(id, it) }) { MusicActions.showError(context, it) }
++        }
++    }
++
++    private fun setCover(id: String, cover: String?) = MusicLibrary.update { data -> data.withPlaylist(id) { it.copy(cover = cover) } }
++
++    private fun source() = BundleCompat.getSerializable(requireArguments(), SOURCE, Source::class.java)
++
 +    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-+        val source = BundleCompat
-+            .getSerializable(requireArguments(), SOURCE, Source::class.java) ?: return
-+        when (source) {
++        when (val source = source() ?: return) {
 +            Source.Liked -> observe { getString(R.string.music_liked_songs) to it.liked }
 +
 +            Source.Recent -> observe { data ->
@@ -1670,8 +2614,15 @@ index 000000000..d64f5a33b
 +            }
 +
 +            is Source.Local -> {
-+                observe(source.id) { data ->
-+                    data.playlists.find { it.id == source.id }?.let { it.name to it.songs }
++                // loading was cancelled when the page was hidden
++                loadingSuggestions = false
++                MusicLibrary.data.observe(viewLifecycleOwner) { data ->
++                    data.playlists.find { it.id == source.id }?.let {
++                        showLocal(it)
++                        if (suggestions == null && suggestionsError == null && !loadingSuggestions) {
++                            loadSuggestions(it.id)
++                        }
++                    }
 +                }
 +                showPlaylistMenu(source.id)
 +            }
@@ -1680,13 +2631,76 @@ index 000000000..d64f5a33b
 +        }
 +    }
 +
-+    private fun observe(playlist: String? = null, content: (MusicData) -> Pair<String, List<Song>>?) {
++    private fun observe(content: (MusicData) -> Pair<String, List<Song>>) {
 +        MusicLibrary.data.observe(viewLifecycleOwner) { data ->
-+            content(data)?.let { (title, songs) ->
-+                binding?.pageTitle?.text = title
-+                showSongs(songs, playlist)
-+            }
++            val (title, songs) = content(data)
++            binding?.pageTitle?.text = title
++            adapter.rows = collectionRows(songs)
 +        }
++    }
++
++    // region Playlists of the library
++
++    private fun showLocal(list: MusicPlaylist) {
++        binding?.pageTitle?.text = list.name
++        adapter.rows = listOfNotNull(list.shownCover?.let(MusicRow::Cover)) +
++            collectionRows(list.songs, list.id) +
++            suggestionRows(list)
++    }
++
++    private fun loadSuggestions(id: String) {
++        val data = MusicLibrary.get()
++        val list = data.playlists.find { it.id == id } ?: return
++        if (list.songs.isEmpty()) {
++            return
++        }
++        fun refresh() = MusicLibrary.get().playlists.find { it.id == id }?.let(::showLocal)
++        suggestions = null
++        suggestionsError = null
++        loadingSuggestions = true
++        refresh()
++        load(
++            Single.fromCallable { Recommender.forPlaylist(data, list) },
++            onError = {
++                loadingSuggestions = false
++                suggestionsError = it
++                refresh()
++            }
++        ) {
++            loadingSuggestions = false
++            suggestions = it
++            refresh()
++        }
++    }
++
++    private fun suggestionRows(list: MusicPlaylist): List<MusicRow> {
++        if (list.songs.isEmpty()) {
++            return emptyList()
++        }
++        val header = MusicRow.Header(getString(R.string.music_suggestions))
++        suggestionsError?.let { return listOf(header, errorRow(it) { loadSuggestions(list.id) }) }
++        val known = list.songs.mapTo(HashSet(), Song::id)
++        // those that were just added give their place to the next ones
++        val songs = suggestions?.filter { it.id !in known }
++            ?: return listOf(header, MusicRow.Loading())
++        val more = R.string.music_more_suggestions to { loadSuggestions(list.id) }
++        if (songs.isEmpty()) {
++            return listOf(header, MusicRow.Buttons(listOf(more)))
++        }
++        val play = R.string.music_play to { MusicActions.play(music, songs, 0, list.id) }
++        return listOf(header, MusicRow.Buttons(listOf(play, more))) +
++            songs.take(SHOWN_SUGGESTIONS).mapIndexed { index, song ->
++                MusicRow.SongRow(
++                    song,
++                    onMenu = { MusicActions.showMenu(music, it, song) },
++                    onAdd = {
++                        MusicLibrary.update { data ->
++                            data.withPlaylist(list.id) { it.plus(listOf(song)) }
++                        }
++                    },
++                    onClick = { MusicActions.play(music, songs, index, list.id) }
++                )
++            }
 +    }
 +
 +    private fun showPlaylistMenu(id: String) {
@@ -1703,6 +2717,16 @@ index 000000000..d64f5a33b
 +                        }
 +                    }
 +                    true
++                }
++                menu.add(R.string.music_change_cover).setOnMenuItemClickListener {
++                    chooseCover.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
++                    true
++                }
++                if (list.cover != null) {
++                    menu.add(R.string.music_remove_cover).setOnMenuItemClickListener {
++                        setCover(id, null)
++                        true
++                    }
 +                }
 +                menu.add(R.string.delete).setOnMenuItemClickListener {
 +                    confirmDelete(list)
@@ -1724,6 +2748,8 @@ index 000000000..d64f5a33b
 +            .setNegativeButton(R.string.cancel, null)
 +            .show()
 +    }
++
++    // endregion
 +
 +    private fun loadRemote(source: Source.Remote) {
 +        binding?.pageTitle?.text = source.name
@@ -1754,34 +2780,34 @@ index 000000000..d64f5a33b
 +        return items.mapNotNull(Song::from).distinctBy(Song::id)
 +    }
 +
-+    private fun showRemote(source: Source.Remote, songs: List<Song>) = showSongs(songs) {
-+        listOf(
-+            R.string.music_save_playlist to {
-+                MusicLibrary.createPlaylist(source.name, songs)
-+                Toast.makeText(requireContext(), R.string.music_saved, Toast.LENGTH_SHORT).show()
-+            }
-+        )
++    private fun showRemote(source: Source.Remote, songs: List<Song>) {
++        val save = R.string.music_save_playlist to {
++            MusicLibrary.createPlaylist(source.name, songs)
++            Toast.makeText(requireContext(), R.string.music_saved, Toast.LENGTH_SHORT).show()
++        }
++        adapter.rows = collectionRows(songs, extraButton = save)
 +    }
 +
-+    private fun showSongs(
++    private fun collectionRows(
 +        songs: List<Song>,
 +        playlist: String? = null,
-+        extraButtons: () -> List<Pair<Int, () -> Unit>> = ::emptyList
-+    ) {
-+        adapter.rows = if (songs.isEmpty()) {
-+            listOf(MusicRow.Message(getString(R.string.music_empty)))
-+        } else {
-+            val buttons = listOf(
-+                R.string.music_play to { MusicActions.play(music, songs) },
-+                R.string.music_shuffle to { MusicActions.play(music, songs.shuffled()) }
-+            )
-+            listOf(MusicRow.Buttons(buttons + extraButtons())) + songRows(songs, playlist)
++        extraButton: Pair<Int, () -> Unit>? = null
++    ): List<MusicRow> {
++        if (songs.isEmpty()) {
++            return listOf(MusicRow.Message(getString(R.string.music_empty)))
 +        }
++        val buttons = listOfNotNull(
++            R.string.music_play to { MusicActions.play(music, songs) },
++            R.string.music_shuffle to { MusicActions.play(music, songs.shuffled()) },
++            extraButton
++        )
++        return listOf(MusicRow.Buttons(buttons)) + songRows(songs, playlist)
 +    }
 +
 +    companion object {
 +        private const val SOURCE = "source"
 +        private const val MAX_REMOTE_SONGS = 1000
++        private const val SHOWN_SUGGESTIONS = 10
 +
 +        private fun create(source: Source) = MusicCollectionPage().apply {
 +            arguments = Bundle().apply { putSerializable(SOURCE, source) }
@@ -1798,10 +2824,10 @@ index 000000000..d64f5a33b
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/music/MusicRows.kt b/app/src/main/java/org/schabi/newpipe/music/MusicRows.kt
 new file mode 100644
-index 000000000..5d0b42c0c
+index 000000000..868ef6697
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/music/MusicRows.kt
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,205 @@
 +package org.schabi.newpipe.music
 +
 +import android.graphics.Typeface
@@ -1848,6 +2874,7 @@ index 000000000..5d0b42c0c
 +    data class SongRow(
 +        val song: Song,
 +        val onMenu: (View) -> Unit,
++        val onAdd: (() -> Unit)? = null,
 +        val onClick: () -> Unit
 +    ) : MusicRow
 +
@@ -1859,6 +2886,8 @@ index 000000000..5d0b42c0c
 +        val round: Boolean = false,
 +        val onClick: () -> Unit
 +    ) : MusicRow
++
++    data class Cover(val url: String) : MusicRow
 +
 +    data class Buttons(val buttons: List<Pair<Int, () -> Unit>>) : MusicRow
 +
@@ -1888,6 +2917,7 @@ index 000000000..5d0b42c0c
 +    override fun getItemViewType(position: Int) = when (rows[position]) {
 +        is MusicRow.SongRow, is MusicRow.Collection -> R.layout.item_music_row
 +        is MusicRow.Buttons -> R.layout.item_music_buttons
++        is MusicRow.Cover -> R.layout.item_music_cover
 +        is MusicRow.Header, is MusicRow.Message, is MusicRow.Loading -> R.layout.item_music_text
 +    }
 +
@@ -1911,6 +2941,9 @@ index 000000000..5d0b42c0c
 +            is MusicRow.Collection -> bindCollection(ItemMusicRowBinding.bind(view), row)
 +
 +            is MusicRow.Buttons -> bindButtons(view as LinearLayout, row)
++
++            is MusicRow.Cover ->
++                view.findViewById<ImageView>(R.id.big_cover).loadCover(row.url, BIG_COVER_SIZE)
 +        }
 +    }
 +
@@ -1944,6 +2977,8 @@ index 000000000..5d0b42c0c
 +        row.rowCover.loadCover(item.song.thumbnail, COVER_SIZE)
 +        row.rowMenu.isVisible = true
 +        row.rowMenu.setOnClickListener(item.onMenu)
++        row.rowAdd.isVisible = item.onAdd != null
++        row.rowAdd.setOnClickListener { item.onAdd?.invoke() }
 +        row.root.setOnClickListener { item.onClick() }
 +        row.root.setOnLongClickListener {
 +            item.onMenu(row.rowMenu)
@@ -1970,6 +3005,7 @@ index 000000000..5d0b42c0c
 +            row.rowCover.loadCover(item.cover, COVER_SIZE)
 +        }
 +        row.rowMenu.isVisible = false
++        row.rowAdd.isVisible = false
 +        row.root.setOnClickListener { item.onClick() }
 +        row.root.setOnLongClickListener(null)
 +        row.root.isLongClickable = false
@@ -1984,6 +3020,7 @@ index 000000000..5d0b42c0c
 +
 +    companion object {
 +        private const val COVER_SIZE = 226
++        private const val BIG_COVER_SIZE = 480
 +    }
 +}
 +
@@ -1995,6 +3032,317 @@ index 000000000..5d0b42c0c
 +    chip.setOnClickListener { onClick() }
 +    addView(chip)
 +    return chip
++}
+diff --git a/app/src/main/java/org/schabi/newpipe/music/PlaylistCover.kt b/app/src/main/java/org/schabi/newpipe/music/PlaylistCover.kt
+new file mode 100644
+index 000000000..6e44033a7
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/music/PlaylistCover.kt
+@@ -0,0 +1,39 @@
++package org.schabi.newpipe.music
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.media.ThumbnailUtils
++import android.net.Uri
++import android.util.Base64
++import coil3.executeBlocking
++import coil3.imageLoader
++import coil3.request.ErrorResult
++import coil3.request.ImageRequest
++import coil3.request.SuccessResult
++import coil3.request.allowHardware
++import coil3.toBitmap
++import java.io.ByteArrayOutputStream
++
++/** Pictures of the user as covers: small and square, since they are stored in the library. */
++object PlaylistCover {
++    const val PREFIX = "data:image/jpeg;base64,"
++    private const val SIZE = 480
++    private const val QUALITY = 85
++
++    /** Must be called in the background. */
++    fun encode(context: Context, picture: Uri): String {
++        val request = ImageRequest.Builder(context)
++            .data(picture)
++            .size(SIZE * 2)
++            .allowHardware(false)
++            .build()
++        val bitmap = when (val result = context.imageLoader.executeBlocking(request)) {
++            is SuccessResult -> result.image.toBitmap()
++            is ErrorResult -> throw result.throwable
++        }
++        val square = ThumbnailUtils.extractThumbnail(bitmap, SIZE, SIZE)
++        val output = ByteArrayOutputStream()
++        square.compress(Bitmap.CompressFormat.JPEG, QUALITY, output)
++        return PREFIX + Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
++    }
++}
+diff --git a/app/src/main/java/org/schabi/newpipe/music/Recommender.kt b/app/src/main/java/org/schabi/newpipe/music/Recommender.kt
+new file mode 100644
+index 000000000..c55353fec
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/music/Recommender.kt
+@@ -0,0 +1,131 @@
++package org.schabi.newpipe.music
++
++import java.util.Locale
++import java.util.concurrent.Callable
++import java.util.concurrent.Executors
++import kotlin.math.ln
++import kotlin.math.pow
++import kotlin.random.Random
++
++/**
++ * Recommends music from what is in the library. The taste is computed on the device: YouTube only
++ * gets the ids of a few songs, to tell what goes well with them.
++ */
++object Recommender {
++    private const val SEEDS = 6
++    private const val MAX_PER_ARTIST = 3
++    private const val HALF_LIFE_DAYS = 30.0
++    private const val MILLIS_PER_DAY = 24 * 60 * 60 * 1000.0
++    private const val LONGEST_SONG = 12 * 60L
++
++    class Taste(val songs: Map<Song, Double>) {
++        val artists: Map<String, Double> = songs.entries
++            .groupBy({ artistKey(it.key) }, { it.value })
++            .mapValues { it.value.sum() }
++        val versions = songs.keys.mapTo(HashSet(), ::versionKey)
++    }
++
++    /** How much each known song says about what the user likes. */
++    fun tasteOf(data: MusicData, now: Long): Taste {
++        val weights = LinkedHashMap<String, Pair<Song, Double>>()
++        fun add(song: Song, weight: Double) {
++            weights[song.id] = song to ((weights[song.id]?.second ?: 0.0) + weight)
++        }
++        data.liked.forEach { add(it, 3.0) }
++        data.playlists.flatMap { it.songs }.forEach { add(it, 1.5) }
++        data.history.forEach {
++            val age = (now - it.lastPlayed).coerceAtLeast(0) / MILLIS_PER_DAY
++            add(it.song, 2 * ln(1.0 + it.count) * 0.5.pow(age / HALF_LIFE_DAYS))
++        }
++        return Taste(weights.values.toMap())
++    }
++
++    /** Random, so that each time there is something new, but favourites are chosen more often. */
++    fun pickSeeds(songs: Map<Song, Double>, count: Int, random: Random = Random): List<Song> {
++        val shuffled = songs.entries
++            .filter { it.value > 0 }
++            .sortedByDescending { random.nextDouble().pow(1 / it.value) }
++            .map { it.key }
++        // one song of each artist, and only then more of the same ones
++        val byArtist = shuffled.distinctBy(::artistKey)
++        return (byArtist + (shuffled - byArtist.toSet())).take(count)
++    }
++
++    /**
++     * Songs that appear in several radios, early in them, or that are from favourite artists
++     * come first. Songs that are already known are left out, also in other versions.
++     */
++    fun rank(radios: List<List<Song>>, taste: Taste, exclude: Collection<Song>): List<Song> {
++        val excludedIds = exclude.mapTo(HashSet(), Song::id)
++        val excludedVersions = exclude.mapTo(HashSet(), ::versionKey)
++        val scores = LinkedHashMap<String, Pair<Song, Double>>()
++        radios.forEach { radio ->
++            radio.forEachIndexed { position, song ->
++                val key = versionKey(song)
++                if (song.id !in excludedIds && key !in excludedVersions &&
++                    song.duration in 1..LONGEST_SONG
++                ) {
++                    val known = scores[key]
++                    scores[key] = (known?.first ?: song) to
++                        ((known?.second ?: 0.0) + 1 / (1 + position / 10.0))
++                }
++            }
++        }
++        val perArtist = HashMap<String, Int>()
++        return scores.values
++            .map { (song, score) ->
++                song to score * (1 + 0.3 * ln(1 + (taste.artists[artistKey(song)] ?: 0.0)))
++            }
++            .sortedByDescending { it.second }
++            .map { it.first }
++            .filter { perArtist.merge(artistKey(it), 1, Int::plus)!! <= MAX_PER_ARTIST }
++    }
++
++    /** Must be called in the background. */
++    fun forUser(data: MusicData): List<Song> {
++        val taste = tasteOf(data, System.currentTimeMillis())
++        return rank(radios(pickSeeds(taste.songs, SEEDS)), taste, taste.songs.keys)
++    }
++
++    /** Must be called in the background. Songs that would fit in a playlist. */
++    fun forPlaylist(data: MusicData, playlist: MusicPlaylist): List<Song> {
++        val seeds = pickSeeds(playlist.songs.associateWith { 1.0 }, SEEDS)
++        // what fits is told by the playlist, not by everything else the user listens to
++        return rank(radios(seeds), Taste(playlist.songs.associateWith { 1.0 }), playlist.songs)
++    }
++
++    private fun radios(seeds: List<Song>): List<List<Song>> {
++        if (seeds.isEmpty()) {
++            return emptyList()
++        }
++        val executor = Executors.newFixedThreadPool(3)
++        try {
++            val results = executor
++                .invokeAll(seeds.map { seed -> Callable { YouTubeMusic.radio(seed.id) } })
++                .map { runCatching { it.get() } }
++            // some missing radio does not matter, unless there is none
++            return results.mapNotNull { it.getOrNull() }.ifEmpty {
++                throw results.first().exceptionOrNull()!!.let { it.cause ?: it }
++            }
++        } finally {
++            executor.shutdownNow()
++        }
++    }
++
++    private val SEPARATORS = Regex(" feat\\.? | ft\\.? | con | with | [y&x] |, ")
++    private val EXTRAS = Regex("\\(.*?\\)|\\[.*?]| - .*(remaster|live|version|edit).*")
++    private val NOT_LETTERS = Regex("[^\\p{L}\\p{N}]+")
++
++    fun mainArtist(song: Song) = song.artist.split(SEPARATORS).first().trim()
++
++    fun artistKey(song: Song) = mainArtist(song).lowercase(Locale.ROOT)
++
++    /** The same for the remastered, live and video versions of a song. */
++    fun versionKey(song: Song): String {
++        val artist = artistKey(song)
++        val title = song.title.lowercase(Locale.ROOT)
++        val clean = title.replace(EXTRAS, "").removePrefix("$artist - ")
++            .replace(NOT_LETTERS, " ").trim()
++        return "$artist|${clean.ifEmpty { title }}"
++    }
++}
+diff --git a/app/src/main/java/org/schabi/newpipe/music/YouTubeMusic.kt b/app/src/main/java/org/schabi/newpipe/music/YouTubeMusic.kt
+new file mode 100644
+index 000000000..a2b7f35de
+--- /dev/null
++++ b/app/src/main/java/org/schabi/newpipe/music/YouTubeMusic.kt
+@@ -0,0 +1,123 @@
++package org.schabi.newpipe.music
++
++import android.util.Log
++import java.io.IOException
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonArray
++import kotlinx.serialization.json.JsonElement
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.buildJsonObject
++import kotlinx.serialization.json.contentOrNull
++import kotlinx.serialization.json.intOrNull
++import kotlinx.serialization.json.jsonArray
++import kotlinx.serialization.json.jsonObject
++import kotlinx.serialization.json.jsonPrimitive
++import kotlinx.serialization.json.put
++import kotlinx.serialization.json.putJsonObject
++import org.schabi.newpipe.DownloaderImpl
++import org.schabi.newpipe.extractor.NewPipe
++import org.schabi.newpipe.extractor.ServiceList
++import org.schabi.newpipe.extractor.playlist.PlaylistInfo
++import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
++
++/** The radio of a song: what YouTube Music would play after it. Needs no account. */
++object YouTubeMusic {
++    private const val TAG = "YouTubeMusic"
++
++    /** Must be called in the background. The song itself is not part of its radio. */
++    fun radio(id: String): List<Song> {
++        val songs = try {
++            requestRadio(id)
++        } catch (e: Exception) {
++            Log.w(TAG, "Using the radio of the extractor", e)
++            emptyList()
++        }
++        return songs.ifEmpty { extractorRadio(id) }.filter { it.id != id }.distinctBy(Song::id)
++    }
++
++    private fun requestRadio(id: String): List<Song> {
++        val body = buildJsonObject {
++            putJsonObject("context") {
++                putJsonObject("client") {
++                    put("clientName", "WEB_REMIX")
++                    put("clientVersion", YoutubeParsingHelper.getYoutubeMusicClientVersion())
++                    put("hl", NewPipe.getPreferredLocalization().languageCode)
++                    val country = NewPipe.getPreferredContentCountry().countryCode
++                    if (country.isNotEmpty()) {
++                        put("gl", country)
++                    }
++                }
++            }
++            put("videoId", id)
++            put("playlistId", "RDAMVM$id")
++            put("isAudioOnly", true)
++        }
++        val response = DownloaderImpl.getInstance().post(
++            "https://music.youtube.com/youtubei/v1/next?prettyPrint=false",
++            mapOf(
++                "Content-Type" to listOf("application/json"),
++                "Origin" to listOf("https://music.youtube.com")
++            ),
++            body.toString().encodeToByteArray()
++        )
++        if (response.responseCode() != 200) {
++            throw IOException("HTTP ${response.responseCode()}")
++        }
++        return parseRadio(response.responseBody())
++    }
++
++    /** The videos are clips instead of songs, but it does not depend on the code above. */
++    private fun extractorRadio(id: String) = PlaylistInfo
++        .getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$id&list=RDAMVM$id")
++        .relatedItems.mapNotNull(Song::from)
++
++    fun parseRadio(response: String): List<Song> {
++        val songs = mutableListOf<Song>()
++        collect(Json.parseToJsonElement(response), songs)
++        return songs
++    }
++
++    private fun collect(element: JsonElement, songs: MutableList<Song>) {
++        when (element) {
++            is JsonObject -> element.forEach { (key, value) ->
++                when (key) {
++                    "playlistPanelVideoRenderer" -> toSong(value.jsonObject)?.let(songs::add)
++
++                    // the video of a song that was already found
++                    "counterpart" -> Unit
++
++                    else -> collect(value, songs)
++                }
++            }
++
++            is JsonArray -> element.forEach { collect(it, songs) }
++
++            is JsonPrimitive -> Unit
++        }
++    }
++
++    private fun toSong(item: JsonObject): Song? {
++        val id = (item["videoId"] as? JsonPrimitive)?.contentOrNull ?: return null
++        val title = item.texts("title").joinToString("")
++        if (!Song.isValidId(id) || title.isEmpty() || "unplayableText" in item) {
++            return null
++        }
++        // artist • album • year, or artist • views • likes
++        val artist = item.texts("longBylineText").takeWhile { it.trim() != "•" }.joinToString("")
++        val duration = item.texts("lengthText").joinToString("").split(':')
++            .fold(0L) { total, part -> total * 60 + (part.toLongOrNull() ?: 0) }
++        val cover = ((item["thumbnail"] as? JsonObject)?.get("thumbnails") as? JsonArray)
++            ?.map { it.jsonObject }
++            ?.maxByOrNull { it["width"]?.jsonPrimitive?.intOrNull ?: 0 }
++            ?.get("url")?.jsonPrimitive?.contentOrNull
++        val song = Song(id, title, artist.trim(), duration, cover)
++        // many are called "artist - song (official video)"
++        return song.copy(title = LyricsProvider.cleanTitle(song))
++    }
++
++    private fun JsonObject.texts(name: String): List<String> = (get(name) as? JsonObject)
++        ?.get("runs")?.jsonArray
++        ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
++        .orEmpty()
 +}
 diff --git a/app/src/main/java/org/schabi/newpipe/player/MusicPlayerConnection.kt b/app/src/main/java/org/schabi/newpipe/player/MusicPlayerConnection.kt
 new file mode 100644
@@ -2206,13 +3554,14 @@ index be98abb7a..771864db9 100644
              return NavigationHelper.getPlayQueueActivityIntent(player.getContext());
 diff --git a/app/src/main/java/org/schabi/newpipe/player/playqueue/MusicPlayQueue.java b/app/src/main/java/org/schabi/newpipe/player/playqueue/MusicPlayQueue.java
 new file mode 100644
-index 000000000..814689d27
+index 000000000..6a932a8a5
 --- /dev/null
 +++ b/app/src/main/java/org/schabi/newpipe/player/playqueue/MusicPlayQueue.java
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,41 @@
 +package org.schabi.newpipe.player.playqueue;
 +
 +import androidx.annotation.NonNull;
++import androidx.annotation.Nullable;
 +
 +import org.schabi.newpipe.extractor.stream.StreamInfoItem;
 +
@@ -2224,8 +3573,20 @@ index 000000000..814689d27
 + * songs do not end up in the video history.
 + */
 +public final class MusicPlayQueue extends PlayQueue {
-+    public MusicPlayQueue(@NonNull final List<StreamInfoItem> songs, final int index) {
++    /** The id of the playlist these songs were suggested for, if they were. */
++    @Nullable
++    private final String suggestedFor;
++
++    public MusicPlayQueue(@NonNull final List<StreamInfoItem> songs,
++                          final int index,
++                          @Nullable final String suggestedFor) {
 +        super(index, songs.stream().map(PlayQueueItem::new).collect(Collectors.toList()));
++        this.suggestedFor = suggestedFor;
++    }
++
++    @Nullable
++    public String getSuggestedFor() {
++        return suggestedFor;
 +    }
 +
 +    @Override
@@ -2977,10 +4338,10 @@ index 793942568..95f786926 100644
          android:layout_height="wrap_content"
 diff --git a/app/src/main/res/layout/activity_music.xml b/app/src/main/res/layout/activity_music.xml
 new file mode 100644
-index 000000000..ca1071585
+index 000000000..81ce0e6b9
 --- /dev/null
 +++ b/app/src/main/res/layout/activity_music.xml
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,120 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
 +    xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -3047,6 +4408,16 @@ index 000000000..ca1071585
 +                    android:textColor="?android:attr/textColorSecondary"
 +                    android:textSize="12sp" />
 +            </LinearLayout>
++
++            <ImageButton
++                android:id="@+id/mini_add"
++                android:layout_width="48dp"
++                android:layout_height="48dp"
++                android:background="?attr/selectableItemBackgroundBorderless"
++                android:contentDescription="@string/music_add_here"
++                android:src="@drawable/ic_add"
++                android:visibility="gone"
++                app:tint="@color/contrastColor" />
 +
 +            <ImageButton
 +                android:id="@+id/mini_play"
@@ -3309,12 +4680,34 @@ index 000000000..d107124b8
 +    android:orientation="horizontal"
 +    android:paddingHorizontal="16dp"
 +    android:paddingVertical="8dp" />
+diff --git a/app/src/main/res/layout/item_music_cover.xml b/app/src/main/res/layout/item_music_cover.xml
+new file mode 100644
+index 000000000..306874c60
+--- /dev/null
++++ b/app/src/main/res/layout/item_music_cover.xml
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="utf-8"?>
++<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content"
++    android:paddingVertical="12dp">
++
++    <com.google.android.material.imageview.ShapeableImageView
++        android:id="@+id/big_cover"
++        android:layout_width="184dp"
++        android:layout_height="184dp"
++        android:layout_gravity="center_horizontal"
++        android:importantForAccessibility="no"
++        android:scaleType="centerCrop"
++        app:shapeAppearance="@style/RoundedThumbnail" />
++</FrameLayout>
 diff --git a/app/src/main/res/layout/item_music_row.xml b/app/src/main/res/layout/item_music_row.xml
 new file mode 100644
-index 000000000..b55a97b43
+index 000000000..a1e279464
 --- /dev/null
 +++ b/app/src/main/res/layout/item_music_row.xml
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,66 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
 +    xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -3361,6 +4754,16 @@ index 000000000..b55a97b43
 +            android:textColor="?android:attr/textColorSecondary"
 +            android:textSize="13sp" />
 +    </LinearLayout>
++
++    <ImageButton
++        android:id="@+id/row_add"
++        android:layout_width="48dp"
++        android:layout_height="48dp"
++        android:background="?attr/selectableItemBackgroundBorderless"
++        android:contentDescription="@string/music_add_here"
++        android:src="@drawable/ic_add"
++        android:visibility="gone"
++        app:tint="@color/contrastColor" />
 +
 +    <ImageButton
 +        android:id="@+id/row_menu"
@@ -3918,10 +5321,10 @@ index 000000000..915b082d1
 +    style="@style/ModuleChip" />
 diff --git a/app/src/main/res/layout/view_now_playing.xml b/app/src/main/res/layout/view_now_playing.xml
 new file mode 100644
-index 000000000..4cac3f631
+index 000000000..577e045aa
 --- /dev/null
 +++ b/app/src/main/res/layout/view_now_playing.xml
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,240 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
 +    xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -3988,6 +5391,19 @@ index 000000000..4cac3f631
 +            app:layout_constraintStart_toStartOf="parent"
 +            app:layout_constraintTop_toTopOf="parent"
 +            app:shapeAppearance="@style/RoundedThumbnail" />
++
++        <androidx.recyclerview.widget.RecyclerView
++            android:id="@+id/player_lyrics"
++            android:layout_width="0dp"
++            android:layout_height="0dp"
++            android:fadingEdgeLength="40dp"
++            android:requiresFadingEdge="vertical"
++            android:visibility="gone"
++            app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager"
++            app:layout_constraintBottom_toBottomOf="parent"
++            app:layout_constraintEnd_toEndOf="parent"
++            app:layout_constraintStart_toStartOf="parent"
++            app:layout_constraintTop_toTopOf="parent" />
 +    </androidx.constraintlayout.widget.ConstraintLayout>
 +
 +    <LinearLayout
@@ -4124,12 +5540,30 @@ index 000000000..4cac3f631
 +            tools:ignore="PrivateResource" />
 +    </LinearLayout>
 +
-+    <TextView
-+        android:id="@+id/player_queue"
-+        style="@style/ModuleChip"
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
 +        android:layout_marginTop="16dp"
-+        android:layout_marginEnd="0dp"
-+        android:text="@string/music_queue" />
++        android:gravity="center"
++        android:paddingHorizontal="16dp">
++
++        <TextView
++            android:id="@+id/player_show_lyrics"
++            style="@style/ModuleChip"
++            android:text="@string/music_lyrics" />
++
++        <TextView
++            android:id="@+id/player_queue"
++            style="@style/ModuleChip"
++            android:text="@string/music_queue" />
++
++        <TextView
++            android:id="@+id/player_add"
++            style="@style/ModuleChip"
++            android:layout_marginEnd="0dp"
++            android:ellipsize="end"
++            android:visibility="gone" />
++    </LinearLayout>
 +</LinearLayout>
 diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
 index 6f379984a..01032066a 100644
@@ -4164,10 +5598,10 @@ index 000000000..244dbde70
 +</resources>
 diff --git a/app/src/main/res/values-es/claudetube_music.xml b/app/src/main/res/values-es/claudetube_music.xml
 new file mode 100644
-index 000000000..f83837bce
+index 000000000..692a692e9
 --- /dev/null
 +++ b/app/src/main/res/values-es/claudetube_music.xml
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,66 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<resources>
 +    <string name="module_videos">Vídeos</string>
@@ -4205,6 +5639,29 @@ index 000000000..f83837bce
 +    <string name="music_queue">Cola</string>
 +    <string name="music_close">Cerrar el reproductor</string>
 +    <string name="music_now_playing">Reproduciendo</string>
++    <string name="music_recommended">Recomendado para ti</string>
++    <string name="music_suggestions">Sugerencias para esta lista</string>
++    <string name="music_more_suggestions">Ver otras</string>
++    <string name="music_radio">Iniciar radio</string>
++    <string name="music_add_here">Añadir a la lista</string>
++    <string name="music_add_to">+ %s</string>
++    <string name="music_added_to">✓ %s</string>
++    <string name="music_change_cover">Cambiar portada</string>
++    <string name="music_remove_cover">Quitar portada</string>
++    <string name="music_lyrics">Letra</string>
++    <string name="music_no_lyrics">No se ha encontrado la letra de esta canción</string>
++    <string name="playlists_import">Importar listas</string>
++    <string name="playlists_import_file">Archivo (Google Takeout o Claudetube)</string>
++    <string name="playlists_import_link">Enlace de una lista de YouTube</string>
++    <string name="playlists_export">Exportar listas</string>
++    <string name="playlists_link_hint">https://www.youtube.com/playlist?list=…</string>
++    <string name="playlists_link_help">La lista tiene que ser pública u oculta. Si es privada, importa el archivo de Google Takeout.</string>
++    <string name="playlists_choose">¿Qué listas?</string>
++    <string name="playlists_none_found">No hay listas en este archivo</string>
++    <string name="playlists_importing">Importando «%1$s»: %2$d de %3$d</string>
++    <string name="playlists_import_done">%1$d vídeos importados. %2$d ya no están disponibles o ya estaban en la lista.</string>
++    <string name="playlists_exported">Listas exportadas</string>
++    <string name="playlists_invalid_link">Esto no es el enlace de una lista de YouTube</string>
 +    <plurals name="music_song_count">
 +        <item quantity="one">%d canción</item>
 +        <item quantity="many">%d canciones</item>
@@ -4286,10 +5743,10 @@ index 000000000..dd33f1a63
 +</resources>
 diff --git a/app/src/main/res/values/claudetube_music.xml b/app/src/main/res/values/claudetube_music.xml
 new file mode 100644
-index 000000000..e52c3e0c3
+index 000000000..9d7d86eaf
 --- /dev/null
 +++ b/app/src/main/res/values/claudetube_music.xml
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,81 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<resources>
 +    <string name="module_videos">Videos</string>
@@ -4327,6 +5784,29 @@ index 000000000..e52c3e0c3
 +    <string name="music_queue">Queue</string>
 +    <string name="music_close">Close player</string>
 +    <string name="music_now_playing">Now playing</string>
++    <string name="music_recommended">Recommended for you</string>
++    <string name="music_suggestions">Suggestions for this playlist</string>
++    <string name="music_more_suggestions">Show others</string>
++    <string name="music_radio">Start radio</string>
++    <string name="music_add_here">Add to the playlist</string>
++    <string name="music_add_to">+ %s</string>
++    <string name="music_added_to">✓ %s</string>
++    <string name="music_change_cover">Change cover</string>
++    <string name="music_remove_cover">Remove cover</string>
++    <string name="music_lyrics">Lyrics</string>
++    <string name="music_no_lyrics">No lyrics were found for this song</string>
++    <string name="playlists_import">Import playlists</string>
++    <string name="playlists_import_file">File (Google Takeout or Claudetube)</string>
++    <string name="playlists_import_link">YouTube playlist link</string>
++    <string name="playlists_export">Export playlists</string>
++    <string name="playlists_link_hint">https://www.youtube.com/playlist?list=…</string>
++    <string name="playlists_link_help">The playlist must be public or unlisted. For private ones, import the Google Takeout file.</string>
++    <string name="playlists_choose">Which playlists?</string>
++    <string name="playlists_none_found">No playlists were found in this file</string>
++    <string name="playlists_importing">Importing “%1$s”: %2$d of %3$d</string>
++    <string name="playlists_import_done">%1$d videos imported. %2$d are no longer available or were already in the playlist.</string>
++    <string name="playlists_exported">Playlists exported</string>
++    <string name="playlists_invalid_link">This is not the link of a YouTube playlist</string>
 +    <plurals name="music_song_count">
 +        <item quantity="one">%d song</item>
 +        <item quantity="other">%d songs</item>
@@ -4635,6 +6115,96 @@ index becd5c5c9..33cded832 100644
          android:title="@string/manual_update_title"
          app:singleLineTitle="false"
          app:iconSpaceReserved="false" />
+diff --git a/app/src/test/java/org/schabi/newpipe/local/playlist/PlaylistTransferTest.kt b/app/src/test/java/org/schabi/newpipe/local/playlist/PlaylistTransferTest.kt
+new file mode 100644
+index 000000000..6e8ca1fd4
+--- /dev/null
++++ b/app/src/test/java/org/schabi/newpipe/local/playlist/PlaylistTransferTest.kt
+@@ -0,0 +1,84 @@
++package org.schabi.newpipe.local.playlist
++
++import java.io.ByteArrayInputStream
++import java.io.ByteArrayOutputStream
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertThrows
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.schabi.newpipe.database.stream.model.StreamEntity
++import org.schabi.newpipe.extractor.exceptions.ExtractionException
++import org.schabi.newpipe.extractor.stream.StreamType
++
++class PlaylistTransferTest {
++    private fun stream(id: String, title: String, service: Int = 0) = StreamEntity(
++        serviceId = service,
++        url = "https://www.youtube.com/watch?v=$id",
++        title = title,
++        streamType = StreamType.VIDEO_STREAM,
++        duration = 1,
++        uploader = "Canal"
++    )
++
++    @Test
++    fun `reads the file of a playlist of Takeout`() {
++        val csv = "ID del vídeo,Marca de tiempo\r\ndQw4w9WgXcQ,2021-01-01T10:00:00+00:00\r\n" +
++            "aqz-KE-bpKQ,2021-01-02T10:00:00+00:00\r\ndQw4w9WgXcQ,2022\r\n\r\n"
++        val found = PlaylistTransfer.parse("Takeout/YouTube/listas/Cocina-vídeos.csv", csv)!!
++        assertEquals("Cocina", found.name)
++        assertEquals(listOf("dQw4w9WgXcQ", "aqz-KE-bpKQ"), found.ids)
++    }
++
++    @Test
++    fun `ignores files that are not playlists`() {
++        val csv = "Channel Id,Channel Url\nUC_x5XG1OV2P6uZZ5FSM9Ttw,http://www.youtube.com"
++        assertNull(PlaylistTransfer.parse("subscriptions.csv", csv))
++    }
++
++    @Test
++    fun `exported playlists can be read again`() {
++        val output = ByteArrayOutputStream()
++        val lists = listOf(
++            "Uno/dos" to listOf(stream("dQw4w9WgXcQ", "Con \"comillas\", y\ncomas")),
++            "uno_dos" to listOf(stream("aqz-KE-bpKQ", "Otro"), stream("jNQXAC9IVRw", "x", 1))
++        )
++        PlaylistTransfer.write(output, lists)
++        val read = PlaylistTransfer.read(ByteArrayInputStream(output.toByteArray()), "listas.zip")
++        assertEquals(
++            listOf(
++                PlaylistTransfer.Found("Uno_dos", listOf("dQw4w9WgXcQ")),
++                PlaylistTransfer.Found("uno_dos (2)", listOf("aqz-KE-bpKQ"))
++            ),
++            read
++        )
++    }
++
++    @Test
++    fun `leaves out only the videos that do not exist`() {
++        val gone = setOf("v3", "v4", "v40")
++        val ids = (1..50).map { "v$it" }
++        var requests = 0
++        val load = { some: List<String> ->
++            requests++
++            if (some.any(gone::contains)) null else some
++        }
++        assertEquals(ids - gone, PlaylistTransfer.collect(ids, load, gone::contains))
++        assertTrue(requests < 30)
++    }
++
++    @Test
++    fun `an unknown problem is not a missing video`() {
++        assertThrows(ExtractionException::class.java) {
++            PlaylistTransfer.collect<String>(listOf("a", "b"), { null }) { false }
++        }
++    }
++
++    @Test
++    fun `finds the playlist in a link`() {
++        val expected = "https://www.youtube.com/playlist?list=PLabc_-1"
++        assertEquals(expected, PlaylistTransfer.listUrl("https://youtube.com/playlist?list=PLabc_-1&si=x"))
++        assertEquals(expected, PlaylistTransfer.listUrl("https://www.youtube.com/watch?v=a&list=PLabc_-1"))
++        assertNull(PlaylistTransfer.listUrl("https://example.com/?list=PLabc"))
++    }
++}
 diff --git a/app/src/test/java/org/schabi/newpipe/music/MusicDataTest.kt b/app/src/test/java/org/schabi/newpipe/music/MusicDataTest.kt
 new file mode 100644
 index 000000000..55ed0b222
@@ -4728,8 +6298,105 @@ index 000000000..55ed0b222
 +        assertEquals(listOf(song(1)), MusicLibrary.decode(MusicLibrary.encode(broken)).liked)
 +    }
 +}
+diff --git a/app/src/test/java/org/schabi/newpipe/music/RecommenderTest.kt b/app/src/test/java/org/schabi/newpipe/music/RecommenderTest.kt
+new file mode 100644
+index 000000000..8856d98c5
+--- /dev/null
++++ b/app/src/test/java/org/schabi/newpipe/music/RecommenderTest.kt
+@@ -0,0 +1,91 @@
++package org.schabi.newpipe.music
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class RecommenderTest {
++    private fun song(number: Int, title: String = "Song $number", artist: String = "Artist $number") = Song(number.toString().padStart(11, 'a'), title, artist, 200)
++
++    @Test
++    fun `songs in several radios come first`() {
++        val radios = listOf(listOf(song(1), song(2)), listOf(song(3), song(2)))
++        val ranked = Recommender.rank(radios, Recommender.Taste(emptyMap()), emptyList())
++        assertEquals(song(2), ranked.first())
++        assertEquals(3, ranked.size)
++    }
++
++    @Test
++    fun `known songs are left out in any version`() {
++        val known = song(1, "Under Pressure", "Queen")
++        val radio = listOf(
++            known,
++            song(2, "Under Pressure (Remastered 2011)", "Queen"),
++            song(3, "Under Pressure - Live", "Queen y David Bowie"),
++            song(4, "Radio Ga Ga", "Queen")
++        )
++        val ranked = Recommender.rank(listOf(radio), Recommender.Taste(emptyMap()), listOf(known))
++        assertEquals(listOf(song(4, "Radio Ga Ga", "Queen")), ranked)
++    }
++
++    @Test
++    fun `one artist does not fill the list`() {
++        val radio = (1..10).map { song(it, artist = "Same") } + song(11)
++        assertEquals(4, Recommender.rank(listOf(radio), Recommender.Taste(emptyMap()), emptyList()).size)
++    }
++
++    @Test
++    fun `likes and recent plays weigh more`() {
++        val day = 24 * 60 * 60 * 1000L
++        val data = MusicData(
++            liked = listOf(song(1)),
++            history = listOf(PlayedSong(song(2), 5, 400 * day), PlayedSong(song(3), 5, 0))
++        )
++        val taste = Recommender.tasteOf(data, 400 * day)
++        assertTrue(taste.songs.getValue(song(2)) > taste.songs.getValue(song(3)))
++        assertTrue(taste.songs.getValue(song(1)) > taste.songs.getValue(song(3)))
++    }
++
++    @Test
++    fun `seeds are from different artists`() {
++        val songs = (1..5).map { song(it, artist = "Same") } + song(6)
++        val seeds = Recommender.pickSeeds(songs.associateWith { 1.0 }, 2)
++        assertEquals(2, seeds.map(Recommender::artistKey).distinct().size)
++    }
++
++    @Test
++    fun `reads radios`() {
++        val json = """{"a":[{"playlistPanelVideoWrapperRenderer":{"primaryRenderer":
++            {"playlistPanelVideoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Title"}]},
++            "longBylineText":{"runs":[{"text":"One"},{"text":" y "},{"text":"Two"},{"text":" • "},{"text":"Album"}]},
++            "lengthText":{"runs":[{"text":"3:34"}]},"thumbnail":{"thumbnails":[{"url":"s","width":60},{"url":"b","width":120}]}}},
++            "counterpart":[{"counterpartRenderer":{"playlistPanelVideoRenderer":{"videoId":"aqz-KE-bpKQ"}}}]}}]}"""
++        assertEquals(listOf(Song("dQw4w9WgXcQ", "Title", "One y Two", 214, "b")), YouTubeMusic.parseRadio(json))
++    }
++
++    @Test
++    fun `reads synced lyrics`() {
++        val lyrics = Lyrics.synced("[ar:x]\n[00:10.50]One\n[01:02.00][00:20.00]Chorus\n[00:15.00]")
++        assertEquals(listOf(10_500L, 15_000L, 20_000L, 62_000L), lyrics.lines.map { it.time })
++        assertEquals(-1, lyrics.lineAt(0))
++        assertEquals("Chorus", lyrics.lines[lyrics.lineAt(21_000)].text)
++    }
++
++    @Test
++    fun `times of another recording are not used`() {
++        val other = LyricsProvider.Entry(300.0, false, "Words", "[00:01.00]Words")
++        assertFalse(LyricsProvider.best(listOf(other), 200)!!.toLyrics()!!.synced)
++        assertTrue(LyricsProvider.best(listOf(other), 301)!!.toLyrics()!!.synced)
++        assertNull(LyricsProvider.best(emptyList(), 200))
++    }
++
++    @Test
++    fun `cleans the titles of videos`() {
++        fun clean(title: String, artist: String) = LyricsProvider.cleanTitle(song(1, title, artist))
++        assertEquals("Bohemian Rhapsody", clean("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen Official"))
++        assertEquals("Help!", clean("Help! - Remastered 2009", "The Beatles"))
++        assertEquals("Hello (Goodbye)", clean("Hello (Goodbye)", "Someone"))
++    }
++}
 diff --git a/buildSrc/src/main/kotlin/ProjectConfig.kt b/buildSrc/src/main/kotlin/ProjectConfig.kt
-index 5e427806c..3ec065ed0 100644
+index 5e427806c..d2dd7316a 100644
 --- a/buildSrc/src/main/kotlin/ProjectConfig.kt
 +++ b/buildSrc/src/main/kotlin/ProjectConfig.kt
 @@ -13,3 +13,8 @@ const val NEWPIPE_VERSION_NAME = "0.29.3"
@@ -4739,5 +6406,5 @@ index 5e427806c..3ec065ed0 100644
 +
 +// Claudetube: bump the revision for each own release built on the same NewPipe version
 +const val CLAUDETUBE_APPLICATION_ID = "app.claudetube"
-+const val CLAUDETUBE_REVISION = 2
++const val CLAUDETUBE_REVISION = 3
 +const val CLAUDETUBE_VERSION_CODE = NEWPIPE_VERSION_CODE * 100 + CLAUDETUBE_REVISION
